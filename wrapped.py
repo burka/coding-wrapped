@@ -14,8 +14,10 @@ import tomllib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from itertools import count, dropwhile, takewhile
 from pathlib import Path
 from statistics import median
+from urllib.parse import quote
 
 HERE = Path(__file__).parent
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "coding-wrapped/config.toml"
@@ -95,20 +97,57 @@ def scan(name, host, start, end, emails):
     return json.loads(done.stdout)
 
 
-def gh(host, path):
-    """Body and number of the last page; empty for empty or vanished repositories."""
-    done = subprocess.run(["gh", "api", "-i", "--hostname", host, path], capture_output=True, text=True, check=False)
+def api(tool, host, path, env=None):
+    """Headers and body of a response from `gh` or `glab`."""
+    done = subprocess.run([tool, "api", "-i", "--hostname", host, path], capture_output=True, encoding="utf-8", check=False, env=env)
     if done.returncode:
-        if re.search("HTTP (404|409|451)", done.stderr):
-            return [], 1
-        sys.exit(f"failed: {host}/{path}\n{done.stderr.strip()}")
+        sys.exit(f"{path.partition('?')[0]}: {' '.join(done.stderr.split())}")
     head, _, body = done.stdout.replace("\r\n", "\n").partition("\n\n")
-    last = re.search(r'[?&]page=(\d+)[^>]*>; rel="last"', head)
-    return json.loads(body), int(last[1]) if last else 1
+    return head, json.loads(body)
+
+
+def pages(tool, host, path, env=None):
+    """The items of all pages. GitLab does not tell how many there are, so one after the other."""
+    for page in count(1):
+        head, body = api(tool, host, f"{path}&per_page=100&page={page}", env)
+        yield from body
+        if 'rel="next"' not in head:
+            return
+
+
+def repo_commits(skipped, repo, *request):
+    """All commits of one repository; none if it is empty or gone, or blocked for this login, which is reported."""
+    try:
+        return list(pages(*request))
+    except SystemExit as error:
+        if re.search("HTTP (404|409|451)", str(error)):
+            return []
+        if "HTTP 403" not in str(error) or re.search("rate limit|abuse", str(error), re.IGNORECASE):
+            raise
+        skipped.append(f"skipped {repo}: {error}")
+        return []
+
+
+def subject(message):
+    """The subject as git shows it: the first lines up to a blank one, joined."""
+    lines = (line.rstrip(" \t\r") for line in message.split("\n"))
+    return " ".join(takewhile(bool, dropwhile(lambda line: not line, lines)))
+
+
+def forge_result(name, found, counts, skipped, start, end):
+    """What a login did in the period, from (hash, author time, message, number of parents)."""
+    rows = [(sha, int(datetime.fromisoformat(time).timestamp()), subject(message), parents) for sha, time, message, parents in found]
+    rows = [row for row in rows if str(start) <= local_day(row[1]) <= str(end)]
+    commits = [(sha, stamp, text, None) for sha, stamp, text, parents in rows if parents < 2]
+    return {"name": name, "commits": commits, "shas": {row[0] for row in rows}, "counts": counts, "skipped": skipped}
 
 
 def github(host, login, start, end):
     """Commits on default branches, cloned or not, plus the number of pull requests, issues and reviews."""
+    token = subprocess.run(["gh", "auth", "token", "--hostname", host, "--user", login], capture_output=True, text=True, check=False)
+    if token.returncode:
+        sys.exit(f"no login {login} on {host}: run `gh auth login --hostname {host}` ({' '.join(token.stderr.split())})")
+    env = os.environ | dict.fromkeys(("GH_TOKEN", "GH_ENTERPRISE_TOKEN"), token.stdout.strip())
     span = f"created:{start}..{end}"
     queries = {
         "prs": f"author:{login} is:pr {span}",
@@ -116,34 +155,38 @@ def github(host, login, start, end):
         "issues": f"author:{login} is:issue {span}",
         "reviews": f"reviewed-by:{login} -author:{login} is:pr {span}",
     }
+    counts = {key: api("gh", host, "search/issues?q=" + query.replace(" ", "+"), env)[1]["total_count"] for key, query in queries.items()}
+    repos = [r["full_name"] for r in pages("gh", host, "user/repos?sort=pushed", env) if (r["pushed_at"] or "") >= str(start)]
+    options, skipped = f"author={login}&since={start - timedelta(2)}T00:00:00Z", []
     with ThreadPoolExecutor(8) as pool:  # stays below GitHub's secondary rate limits
+        found = pool.map(lambda repo: repo_commits(skipped, repo, "gh", host, f"repos/{repo}/commits?{options}", env), repos)
+        rows = [(c["sha"], c["commit"]["author"]["date"], c["commit"]["message"], len(c["parents"])) for repo in found for c in repo]
+    return forge_result("GitHub", rows, counts, skipped, start, end)
 
-        def pages(paths):
-            """All pages of all paths."""
-            paths = [f"{p}&per_page=100" for p in paths]
-            firsts = list(pool.map(lambda p: gh(host, p), paths))
-            rest = [f"{p}&page={n}" for p, (_, last) in zip(paths, firsts, strict=True) for n in range(2, last + 1)]
-            return [item for body, _ in [*firsts, *pool.map(lambda p: gh(host, p), rest)] for item in body]
 
-        counts = {k: gh(host, "search/issues?q=" + q.replace(" ", "+"))[0]["total_count"] for k, q in queries.items()}
-        repos = [r["full_name"] for r in pages(["user/repos?sort=pushed"]) if (r["pushed_at"] or "") >= str(start)]
-        found = pages([f"repos/{r}/commits?author={login}&since={start - timedelta(2)}T00:00:00Z" for r in repos])
-    rows = [
-        (
-            c["sha"],
-            int(datetime.fromisoformat(c["commit"]["author"]["date"]).timestamp()),
-            " ".join(c["commit"]["message"].strip().split("\n\n")[0].splitlines()),
-            len(c["parents"]) > 1,
-        )
-        for c in found
-    ]
-    rows = [row for row in rows if str(start) <= local_day(row[1]) <= str(end)]
-    return {
-        "commits": [(sha, stamp, subject, None) for sha, stamp, subject, merge in rows if not merge],
-        "shas": {row[0] for row in rows},
-        "counts": counts,
-        "name": "GitHub",
+def gitlab(host, login, start, end, emails):
+    """Commits on all branches, cloned or not, plus the number of merge requests, issues and reviews."""
+    span = f"created_after={start}&created_before={end + timedelta(1)}"
+    queries = {
+        "prs": f"merge_requests?scope=all&author_username={login}&{span}",
+        "merged": f"merge_requests?scope=all&author_username={login}&state=merged&{span}",
+        "issues": f"issues?scope=created_by_me&{span}",  # gitlab.com refuses scope=all here
+        "reviews": f"merge_requests?scope=all&reviewer_username={login}&not%5Bauthor_username%5D={login}&{span}",
     }
+    totals = {key: re.search(r"(?im)^x-total: (\d+)", api("glab", host, f"{query}&per_page=1")[0]) for key, query in queries.items()}
+    counts = {key: int(total[1]) if total else sys.exit(f"no number of {key} in the answer") for key, total in totals.items()}
+    projects = [(p["path_with_namespace"], p["id"]) for p in pages("glab", host, f"projects?membership=true&simple=true&last_activity_after={start}")]
+    # `author` is a regular expression that minds the case.
+    authors = [quote("".join(f"[{c}]" if c.lower() == c.upper() else f"[{c.lower()}{c.upper()}]" for c in email), safe="") for email in emails]
+    paths = [
+        (name, f"projects/{number}/repository/commits?all=true&author={author}&since={start - timedelta(2)}") for name, number in projects for author in authors
+    ]
+    skipped = []
+    with ThreadPoolExecutor(8) as pool:
+        found = [c for repo in pool.map(lambda path: repo_commits(skipped, path[0], "glab", host, path[1]), paths) for c in repo]
+    own = {email.lower() for email in emails}
+    rows = [(c["id"], c["authored_date"], c["message"], len(c["parent_ids"])) for c in found if c["author_email"].lower() in own]
+    return forge_result("GitLab", rows, counts, sorted(set(skipped)), start, end)
 
 
 def local_day(stamp):
@@ -237,12 +280,20 @@ def summarize(config, hosts, forges, start, end, today):
     }
 
 
+def listed(value):
+    return [value] if isinstance(value, str) else value
+
+
 def collect(config, start, end, today):
     print(f"Reading {', '.join([*config['hosts'], *config.get('github', {})])}; this can take a few minutes.", flush=True)
     with ThreadPoolExecutor() as pool:
         hosts = [pool.submit(scan, name, host, start, end, config["emails"]) for name, host in config["hosts"].items()]
-        forges = [pool.submit(github, host, login, start, end) for host, login in config.get("github", {}).items()]
-        return summarize(config, [f.result() for f in hosts], [f.result() for f in forges], start, end, today)
+        forges = [pool.submit(github, host, login, start, end) for host, logins in config.get("github", {}).items() for login in listed(logins)]
+        forges += [pool.submit(gitlab, host, login, start, end, config["emails"]) for host, login in config.get("gitlab", {}).items()]
+        answers = [f.result() for f in forges]
+        for line in (line for forge in answers for line in forge["skipped"]):
+            print(line, file=sys.stderr)
+        return summarize(config, [f.result() for f in hosts], answers, start, end, today)
 
 
 def draw(data, language):

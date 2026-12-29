@@ -11,6 +11,7 @@ import time
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from unittest import mock
 
 import scan
 import wrapped
@@ -412,6 +413,159 @@ class HostileRepository(Case):
         self.git(self.evil, "config", "remote.origin.url", "ssh://example.com/x")
         self.configure("core.sshCommand", "remote.origin.uploadpack", "core.gitProxy")
         self.assert_nothing_ran()
+
+
+FORGE = """
+import json, os, re, sys
+with open(os.environ["HOME"] + "/calls", "a") as calls:
+    print(json.dumps({"args": sys.argv[1:], "tokens": [os.environ.get("GH_TOKEN"), os.environ.get("GH_ENTERPRISE_TOKEN")]}), file=calls)
+if sys.argv[1:3] == ["auth", "token"]:
+    login = sys.argv[sys.argv.index("--user") + 1]
+    sys.exit("no oauth token found" if login == "stranger" else print("secret-" + login))
+answers = json.load(open(os.environ["HOME"] + "/answers"))
+status, body, headers = next(answer for pattern, answer in answers if re.search(pattern, " ".join(sys.argv[1:])))
+print(f"HTTP/2.0 {status}\\r\\n" + "".join(f"{key}: {value}\\r\\n" for key, value in headers.items()) + "\\r")
+print(json.dumps(body))
+if status != 200:
+    sys.exit(f"gh: {body} (HTTP {status})")
+"""
+
+
+def github_commit(sha, time="2025-03-01T09:00:00Z", message="x", parents=1):
+    return {"sha": sha, "commit": {"author": {"date": time}, "message": message}, "parents": [{}] * parents}
+
+
+def gitlab_commit(sha, time="2025-03-01T10:00:00.000+01:00", message="x", parents=1, email="me@example.com"):
+    return {"id": sha, "authored_date": time, "message": message, "parent_ids": ["p"] * parents, "author_email": email}
+
+
+class Forge(Case):
+    def setUp(self):
+        super().setUp()
+        for name in ("gh", "glab"):
+            self.program(name, FORGE, f"#!{sys.executable}")
+        environment = mock.patch.dict(os.environ, self.env)
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def answers(self, *answers):
+        """(pattern, body[, status[, headers]]): the first pattern found in the arguments answers."""
+        rows = [(pattern, ([200, body, {}] if not rest else [rest[0], body, dict(*rest[1:])])) for pattern, body, *rest in answers]
+        (self.home / "answers").write_text(json.dumps(rows))
+
+    def calls(self):
+        return [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
+
+
+class GitHub(Forge):
+    def answers(self, *answers, repos=("me/a",), counts=0):
+        listed = [{"full_name": name, "pushed_at": "2025-05-01T00:00:00Z"} for name in repos]
+        super().answers(*answers, ("search/issues", {"total_count": counts}), ("user/repos", listed))
+
+    def github(self, login="me", host="github.com"):
+        return wrapped.github(host, login, *YEAR)
+
+    def test_contributions(self):
+        self.answers(("repos/me/a/commits", [github_commit("1"), github_commit("2", message="merge", parents=2)]), counts=3)
+        found = self.github()
+        self.assertEqual(found["commits"], [("1", stamp("2025-03-01T10:00"), "x", None)])
+        self.assertEqual((found["shas"], found["counts"]), ({"1", "2"}, {"prs": 3, "merged": 3, "issues": 3, "reviews": 3}))
+
+    def test_all_pages(self):
+        more = {"Link": '<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=2>; rel="last"'}
+        self.answers(("commits.*[&]page=1$", [github_commit("1")], 200, more), ("commits.*[&]page=2$", [github_commit("2")]))
+        self.assertEqual(self.github()["shas"], {"1", "2"})
+
+    def test_first_and_last_day_are_local(self):
+        times = {"1": "2024-12-31T22:59:59Z", "2": "2024-12-31T23:00:00Z", "3": "2025-12-31T22:59:59Z", "4": "2025-12-31T23:00:00Z"}
+        self.answers(("commits", [github_commit(sha, time) for sha, time in times.items()]))
+        self.assertEqual(self.github()["shas"], {"2", "3"})
+        since = [arg for call in self.calls() for arg in call["args"] if "since=" in arg]
+        self.assertIn("since=2024-12-30", since[0])
+
+    def test_every_account_uses_its_own_token(self):
+        self.answers(("commits", [github_commit("1")]))
+        forges = [self.github(login) for login in ("me", "work")]
+        self.assertEqual(wrapped.forge_stats(forges)["commits"], 1)
+        api = [call for call in self.calls() if call["args"][0] == "api"]
+        self.assertEqual({tuple(call["tokens"]) for call in api}, {("secret-me",) * 2, ("secret-work",) * 2})
+        self.assertNotIn("secret", str([call["args"] for call in self.calls()]))
+        self.assertTrue(all(call["tokens"][0] == "secret-work" for call in api if "author:work" in str(call["args"])))
+
+    def test_unknown_login(self):
+        with self.assertRaises(SystemExit) as failed:
+            self.github("stranger", "git.example.com")
+        for part in ("stranger", "git.example.com", "gh auth login --hostname git.example.com"):
+            self.assertIn(part, str(failed.exception))
+
+    def test_blocked_repository_is_skipped(self):
+        sso = "Resource protected by organization SAML enforcement"
+        self.answers(
+            ("repos/work/b/", sso, 403),
+            ("repos/me/empty/", "Git Repository is empty.", 409),
+            ("commits", [github_commit("1")]),
+            repos=["work/b", "me/empty", "me/a"],
+        )
+        found = self.github()
+        self.assertEqual(found["shas"], {"1"})
+        self.assertEqual(len(found["skipped"]), 1)
+        self.assertRegex(found["skipped"][0], "work/b.*SAML")
+
+    def test_rate_limit_fails(self):
+        self.answers(("repos/me/a/", "API rate limit exceeded for user", 403))
+        with self.assertRaisesRegex(SystemExit, "rate limit"):
+            self.github()
+
+    def test_subject_is_the_one_of_git(self):
+        messages = ["x", "x\n\nbody", "one\ntwo\n\nbody", "x  \ny\t\n \nbody", "\n\nx\n", "x\r\n\r\nbody\r\n", "  indented", "caf\u00e9\u00a0\n\nbody"]
+        for message in messages:
+            with self.subTest(message):
+                self.commit("a", message)
+                self.assertEqual(wrapped.subject(message), self.subjects_of_git())
+
+    def subjects_of_git(self):
+        return subprocess.run([GIT, "-C", str(self.repos / "a"), "log", "-1", "--format=%s"], capture_output=True, check=True).stdout.decode()[:-1]
+
+
+class GitLab(Forge):
+    def gitlab(self, *emails):
+        return wrapped.gitlab("gitlab.example.com", "me", *YEAR, emails or ["me@example.com"])
+
+    def test_contributions(self):
+        rows = [
+            gitlab_commit("1"),
+            gitlab_commit("2", message="merge", parents=2),
+            gitlab_commit("3", email="some@example.com"),
+            gitlab_commit("4", email="Me@Example.com"),
+        ]
+        self.answers(
+            ("projects[?]", [{"id": 7, "path_with_namespace": "me/a"}]),
+            ("projects/7/repository/commits", rows),
+            ("merge_requests.*reviewer_username=me", [], 200, {"X-Total": 4}),
+            ("merge_requests.*author_username=me.*state=merged", [], 200, {"X-Total": 2}),
+            ("merge_requests.*author_username=me", [], 200, {"X-Total": 3}),
+            ("issues", [], 200, {"X-Total": 5}),
+        )
+        found = self.gitlab("ME@example.com")
+        self.assertEqual([row[0] for row in found["commits"]], ["1", "4"])
+        self.assertEqual(found["commits"][0], ("1", stamp("2025-03-01T10:00"), "x", None))
+        self.assertEqual((found["name"], found["shas"], found["counts"]), ("GitLab", {"1", "2", "4"}, {"prs": 3, "merged": 2, "issues": 5, "reviews": 4}))
+        self.assertTrue(all("gitlab.example.com" in call["args"] for call in self.calls()))
+
+    def test_all_pages_and_blocked_projects(self):
+        more = {"Link": '<https://gitlab.example.com/x?page=2>; rel="next"', "X-Next-Page": 2}
+        self.answers(
+            ("projects[?].*[&]page=1$", [{"id": 7, "path_with_namespace": "me/a"}], 200, more),
+            ("projects[?].*[&]page=2$", [{"id": 8, "path_with_namespace": "work/b"}]),
+            ("projects/7/.*[&]page=1$", [gitlab_commit("1")], 200, more),
+            ("projects/7/.*[&]page=2$", [gitlab_commit("2")]),
+            ("projects/8/", "Forbidden", 403),
+            ("merge_requests|issues", [], 200, {"X-Total": 0}),
+        )
+        found = self.gitlab()
+        self.assertEqual(found["shas"], {"1", "2"})
+        self.assertEqual(len(found["skipped"]), 1)
+        self.assertIn("work/b", found["skipped"][0])
 
 
 if __name__ == "__main__":
