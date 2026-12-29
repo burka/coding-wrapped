@@ -299,6 +299,73 @@ class Scan(Case):
         ast.parse((HERE / "scan.py").read_text(), feature_version=(3, 8))
 
 
+class Agents(Case):
+    def npx(self, name):
+        path = self.home / f"npx-{name}"
+        return path.read_text().strip() if path.exists() else None
+
+    def fails(self, **job):
+        done = self.run_scan(**job)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("Traceback", done.stderr)
+        return done.stderr
+
+    def test_ccusage_is_pinned(self):
+        self.scan()
+        self.assertRegex(self.npx("args"), r"^-y ccusage@\d+\.\d+\.\d+ daily ")
+
+    def test_only_directories_with_logs_are_passed(self):
+        for name in (".claude/projects", ".claude-work/projects", ".claude-empty", "sessions"):
+            (self.home / name).mkdir(parents=True)
+        self.scan(agents={"CLAUDE_CONFIG_DIR": ["~/.claude*", "~/nowhere"]})
+        self.assertEqual(self.npx("dirs"), f"{self.home}/.claude,{self.home}/.claude-work")
+
+    def test_no_directory_with_logs(self):
+        (self.home / ".claude").mkdir()
+        self.program("npx", 'echo "${CLAUDE_CONFIG_DIR-unset}" > "$HOME/npx-dirs"; echo \'{"daily": []}\'')
+        self.scan(agents={"CLAUDE_CONFIG_DIR": ["~/.claude*"]})
+        self.assertEqual(self.npx("dirs"), "unset")
+
+    def test_first_prompt_of_every_directory(self):
+        for name, first in ((".claude", 5000), (".claude-work", 7000)):
+            (self.home / name).mkdir()
+            (self.home / name / "history.jsonl").write_text(f'{{"timestamp": {first}, "display": "\u00e4"}}\n{{"timestamp": 9000}}\n', encoding="utf-8")
+        self.assertEqual(self.scan(agents={"CLAUDE_CONFIG_DIR": ["~/.claude*"]})["first_prompts"], [5, 7])
+        self.assertEqual(self.scan()["first_prompts"], [5])
+
+    def test_usage_false_reads_no_logs(self):
+        (self.home / ".claude/projects").mkdir(parents=True)
+        (self.home / ".claude/history.jsonl").write_text('{"timestamp": 5000}\n')
+        self.assertEqual(self.scan(usage=False), {"commits": [], "usage": [], "agent_commits": [], "first_prompts": []})
+        self.assertIsNone(self.npx("args"))
+
+    def test_without_npx_and_without_a_trace_of_an_agent(self):
+        (self.bin / "npx").unlink()
+        (self.home / ".claude").mkdir()
+        self.assertEqual(self.scan(agents={"CLAUDE_CONFIG_DIR": ["~/.claude*"]})["usage"], [])
+
+    def test_without_npx_but_with_logs(self):
+        (self.bin / "npx").unlink()
+        for name in (".claude-work/projects", ".codex", ".local/share/opencode", "custom"):
+            with self.subTest(name):
+                (self.home / name).mkdir(parents=True)
+                message = self.fails(agents={"CODEX_HOME": ["~/custom"]})
+                self.assertRegex(message, f"npx.*{name}")
+                self.assertIn("usage = false", message)
+                (self.home / name).rmdir()
+
+    def test_ccusage_fails(self):
+        self.program("npx", "echo broken >&2; exit 1")
+        self.assertIn("broken", self.fails())
+        self.program("npx", "echo nonsense")
+        self.assertIn("nonsense", self.fails())
+
+    def test_without_git(self):
+        (self.bin / "git").unlink()
+        self.assertIn("git", self.fails())
+        self.scan(repos=[])
+
+
 class HostileRepository(Case):
     """Anyone can put a bare repository, whose config names programs to run, into a repository you clone."""
 

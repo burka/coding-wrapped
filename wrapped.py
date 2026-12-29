@@ -79,7 +79,14 @@ def period(year, today):
 
 
 def scan(name, host, start, end, emails):
-    job = {"start": str(start), "end": str(end), "emails": emails, "repos": host.get("repos", []), "agents": host.get("agents", {}), "usage": True}
+    job = {
+        "start": str(start),
+        "end": str(end),
+        "emails": emails,
+        "repos": host.get("repos", []),
+        "agents": host.get("agents", {}),
+        "usage": host.get("usage", True),
+    }
     args = ["python3", "-", json.dumps(job)]
     done = run(args if name == "local" else ["ssh", "-C", "-o", "BatchMode=yes", name, shlex.join(args)], input=(HERE / "scan.py").read_text())
     for line in dict.fromkeys(done.stderr.splitlines()):

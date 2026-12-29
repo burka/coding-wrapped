@@ -7,6 +7,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,9 @@ from datetime import date, timedelta
 SKIP = {"node_modules", "target", "snap", ".cache", ".cargo", ".rustup", ".npm", ".bun", ".local", ".git"}
 MAX_DEPTH = 8
 GENERATED = re.compile(r"(^|/)(node_modules|vendor|dist|build|target)/|[._-]lock(\.json|\.yaml|b)?$|go\.sum$|\.(min\.\w+|map|snap|svg|csv|jsonl?)$")
+
+CCUSAGE = "npx -y ccusage@20.1.7"
+AGENT_LOGS = ["~/.claude*/projects", "~/.config/claude/projects", "~/.codex", "~/.local/share/opencode"]
 
 # What coding agents leave in the commits they help with.
 MARKS = {
@@ -103,45 +107,57 @@ def agent_commits(git_dir, emails):
     return sorted((stamp, next(agent for mark, agent in MARKS.items() if mark in f"{subject}\n{body}".lower())) for _, stamp, subject, body in found)[:1]
 
 
-def first_prompts(agents):
+def first_prompts(claude_dirs):
     """Time of the first prompt per Claude Code directory: its prompt history outlives its logs."""
-    for directory in expand(agents.get("CLAUDE_CONFIG_DIR", ["~/.claude"])):
+    for directory in claude_dirs:
         history = os.path.join(directory, "history.jsonl")
         if os.path.exists(history):
-            with open(history) as lines:
+            with open(history, encoding="utf-8") as lines:
                 yield from (json.loads(line)["timestamp"] // 1000 for line in [lines.readline()] if line.strip())
 
 
-def usage(start, end, agents):
-    dirs = {variable: ",".join(expand(patterns)) for variable, patterns in agents.items() if expand(patterns)}
+def usage(start, end, agent_dirs):
+    # ccusage refuses Claude directories without logs.
+    agent_dirs = {key: [p for p in paths if key != "CLAUDE_CONFIG_DIR" or os.path.isdir(os.path.join(p, "projects"))] for key, paths in agent_dirs.items()}
+    dirs = {key: ",".join(paths) for key, paths in agent_dirs.items() if paths}
     # A login shell, because node version managers set PATH only there.
-    command = f"npx -y ccusage@latest daily --json --by-agent --since {start} --until {end}"
     done = subprocess.run(
-        [os.environ.get("SHELL", "bash"), "-lic", command],
+        [os.environ.get("SHELL", "bash"), "-lic", f"{CCUSAGE} daily --json --by-agent --since {start} --until {end}"],
         check=False,
         capture_output=True,
         stdin=subprocess.DEVNULL,
-        text=True,
-        env=os.environ | dirs | {"DO_NOT_TRACK": "1"},
+        encoding="utf-8",
+        env={**os.environ, **dirs, "DO_NOT_TRACK": "1"},
     )
-    if done.returncode:
-        sys.exit(f"ccusage failed (is Node.js installed?):\n{done.stderr}")
+    if done.returncode == 127:  # command not found
+        logs = expand(AGENT_LOGS) + [path for paths in agent_dirs.values() for path in paths]
+        if not logs:
+            return []
+        sys.exit(f"npx is missing, needed to read {logs[0]}: install Node.js there or set `usage = false` for this host")
+    if done.returncode or "{" not in done.stdout:
+        sys.exit(f"ccusage failed: {done.stderr.strip() or done.stdout.strip()}")
     return json.loads(done.stdout[done.stdout.index("{") :])["daily"]
 
 
 def main(job):
+    if job["repos"] and not shutil.which("git"):
+        sys.exit("git is missing: install it there")
     emails = [email.lower() for email in job["emails"]]
     for pattern in job["repos"]:
         if not expand([pattern]):
             skipped(pattern, "no such directory")
+    agent_dirs = {variable: expand(patterns) for variable, patterns in job["agents"].items()} if job["usage"] else {}
+    prompts = list(first_prompts(agent_dirs.get("CLAUDE_CONFIG_DIR", expand(["~/.claude"])))) if job["usage"] else []
     with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
-        ai = pool.submit(usage, job["start"], job["end"], job["agents"])
+        ai = pool.submit(usage, job["start"], job["end"], agent_dirs) if job["usage"] else None
         found = sorted({g for root in expand(job["repos"]) for g in git_dirs(root)})
         marked = pool.map(lambda g: agent_commits(g, emails), found)
         rows = [row for repo in pool.map(lambda g: commits(g, job["start"], emails), found) for row in repo]
         first = [c for repo in marked for c in repo]
-        print(json.dumps({"commits": rows, "usage": ai.result(), "agent_commits": first, "first_prompts": list(first_prompts(job["agents"]))}))
+        print(json.dumps({"commits": rows, "usage": ai.result() if ai else [], "agent_commits": first, "first_prompts": prompts}))
 
 
 if __name__ == "__main__":
+    if sys.version_info < (3, 8):  # noqa: UP036
+        sys.exit("Python 3.8 or newer is needed there")
     main(json.loads(sys.argv[1]))
