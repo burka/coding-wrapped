@@ -3,7 +3,7 @@
   "commits": "Commits",
   "contributions": "mit Merges, PRs und Issues",
   "activeDays": "aktive Tage",
-  "streak": "Tage am Stück",
+  "streak": "Tage-Streak",
   "mergedPrs": "gemergte PRs",
   "bestDay": "am {date}",
   "perDay": "Commits pro Tag",
@@ -15,5 +15,5 @@
   "cost": "zu API-Preisen",
   "cached": "aus dem Cache",
   "measured": "Gemessen seit {date}",
-  "note": "Jahreswerte hochgerechnet aus Verbrauch und Commit-Größen seit {date}, übertragen auf alle Commits."
+  "note": "Hochgerechnet aus Verbrauch und Commit-Größen seit {date}"
 }

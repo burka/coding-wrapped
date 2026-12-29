@@ -33,12 +33,13 @@ function bars(values,labels,labelled,H){
   if(l)o+=`<text x="${x}" y="${H+15}" text-anchor="middle">${l}</text>`;
   if(labelled(i))o+=`<text class="v" x="${Math.min(W-21,x)}" y="${y-4}" text-anchor="middle">${n(values[i])}</text>`});
  return `<svg viewBox="0 0 ${W} ${H+19}">${o}</svg>`}
-// Two weeks per column, so the whole year fits a phone in one strip.
+// Two weeks per column, so the whole year fits a phone in one strip; both Mondays are labelled.
 function heat(){
  const ramp=["40%,#191919","65%,#191919","100%,#fff","65%,#fff","35%,#fff"].map(m=>`color-mix(in oklab,var(--accent) ${m})`),v=Object.values(g.days).sort((a,b)=>a-b),steps=[.2,.4,.6,.8].map(p=>v[Math.floor(v.length*p)]);
- const first=new Date(Date.UTC(year,0,1)),start=(first.getUTCDay()+6)%7,cell=W/Math.ceil((start+366)/14),tall=10.2;let o="";
+ const first=new Date(Date.UTC(year,0,1)),start=(first.getUTCDay()+6)%7,left=36,cell=(W-left)/Math.ceil((start+366)/14),tall=10.2,monday=date(Date.UTC(2024,0,1),{weekday:"short"});
+ let o=[0,7].map(row=>`<text x="0" y="${18+row*tall+9}">${monday}</text>`).join("");
  for(let i=0,d;(d=new Date(+first+i*864e5)).getUTCFullYear()===year;i++){
-   const c=g.days[d.toISOString().slice(0,10)]||0,p=i+start,x=Math.floor(p/14)*cell;
+   const c=g.days[d.toISOString().slice(0,10)]||0,p=i+start,x=left+Math.floor(p/14)*cell;
    o+=`<rect x="${x}" y="${18+p%14*tall}" width="${cell-2.5}" height="${tall-2.5}" rx="2.5" style="fill:${c?ramp[steps.filter(t=>c>=t).length]:"#2a2a2a"}"/>`;
    if(d.getUTCDate()===1)o+=`<text x="${x}" y="13">${M[d.getUTCMonth()]}</text>`}
  return `<svg viewBox="0 0 ${W} ${18+14*tall}">${o}</svg>`}
