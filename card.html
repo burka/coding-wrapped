@@ -1,0 +1,67 @@
+<!DOCTYPE html><html lang="de"><meta charset="utf-8"><title>Wrapped</title>
+<style>
+/* --accent comes from the config; everything else is yours to change here. */
+*{box-sizing:border-box;margin:0}
+body{width:540px;background:#0b0b0b;color:#efefef;font:15px/1.3 system-ui,sans-serif;padding:16px 20px}
+h1{font-size:21px;font-weight:600}h2{font-size:17px;font-weight:600;margin-bottom:8px}
+.sub{color:#a8a8a8}
+.heroes{display:grid;grid-template-columns:1fr 1fr;margin:6px 0 12px}
+.heroes b{display:block;font-size:70px;font-weight:700;line-height:1.1;letter-spacing:-2.5px}
+.tiles{display:grid;grid-template-columns:repeat(4,auto);justify-content:space-between;margin-bottom:14px}
+.tiles b{display:block;font-size:27px;line-height:1.15;letter-spacing:-.5px}
+.card{background:#191919;border-radius:14px;padding:10px 16px;margin-top:8px}
+svg{display:block;width:100%}svg text{fill:#a8a8a8;font-size:14px}svg text.v{fill:#efefef;font-size:13px}
+.head{display:flex;justify-content:space-between;align-items:baseline}
+.key{display:inline-block;width:11px;height:11px;border-radius:3px;margin:0 6px 0 14px}
+.row{display:grid;grid-template-columns:112px 1fr 66px 66px;gap:8px;align-items:center;height:18.5px;white-space:nowrap}
+.row i{display:block;height:12px;border-radius:0 4px 4px 0}.row span:nth-child(n+3){text-align:right}
+.note{color:#a8a8a8;font-size:14px;margin-top:8px}
+</style><body><script>
+const {git:g,github:h,ai,year,color}=/*DATA*/, M=["Jan","Feb","Mär","Apr","Mai","Jun","Jul","Aug","Sep","Okt","Nov","Dez"];
+const W=468;
+document.documentElement.style.setProperty("--accent",color);
+const n=x=>Math.round(x).toLocaleString("de-DE"), mrd=x=>(x<1e10?(x/1e9).toLocaleString("de-DE",{minimumFractionDigits:1,maximumFractionDigits:1}):n(x/1e9))+" Mrd.",rough=x=>Number(x.toPrecision(2)), sum=a=>a.reduce((x,y)=>x+y,0);
+const tile=(v,l)=>`<div><b>${v}</b><span class="sub">${l}</span></div>`;
+// Vertical bars; labelled(i) says which carry their value.
+function bars(values,labels,labelled,H){
+ const w=W/labels.length,max=Math.max(...values);
+ let o=`<line x1="0" x2="${W}" y1="${H}" y2="${H}" stroke="#474747"/>`;
+ labels.forEach((l,i)=>{const h=values[i]/max*(H-17),x=i*w+w/2,y=H-h;
+  o+=`<rect x="${i*w+w*.14}" y="${y}" width="${w*.72}" height="${h}" rx="3" fill="var(--accent)"/>`;
+  if(l)o+=`<text x="${x}" y="${H+15}" text-anchor="middle">${l}</text>`;
+  if(labelled(i))o+=`<text class="v" x="${Math.min(W-21,x)}" y="${y-4}" text-anchor="middle">${n(values[i])}</text>`});
+ return `<svg viewBox="0 0 ${W} ${H+19}">${o}</svg>`}
+// Two weeks per column, so the whole year fits a phone in one strip.
+function heat(){
+ const ramp=["40%,#191919","65%,#191919","100%,#fff","65%,#fff","35%,#fff"].map(m=>`color-mix(in oklab,var(--accent) ${m})`),v=Object.values(g.days).sort((a,b)=>a-b),steps=[.2,.4,.6,.8].map(p=>v[Math.floor(v.length*p)]);
+ const first=new Date(Date.UTC(year,0,1)),start=(first.getUTCDay()+6)%7,cell=W/Math.ceil((start+366)/14),tall=10.2;let o="";
+ for(let i=0,d;(d=new Date(+first+i*864e5)).getUTCFullYear()===year;i++){
+   const c=g.days[d.toISOString().slice(0,10)]||0,p=i+start,x=Math.floor(p/14)*cell;
+   o+=`<rect x="${x}" y="${18+p%14*tall}" width="${cell-2.5}" height="${tall-2.5}" rx="2.5" style="fill:${c?ramp[steps.filter(t=>c>=t).length]:"#2a2a2a"}"/>`;
+   if(d.getUTCDate()===1)o+=`<text x="${x}" y="13">${M[d.getUTCMonth()]}</text>`}
+ return `<svg viewBox="0 0 ${W} ${18+14*tall}">${o}</svg>`}
+// Model versions are folded into their family: claude-opus-5-5 and -5-6 are both Claude Opus.
+const family=m=>m.split(/[-:]/).filter(w=>!/\d/.test(w)).slice(0,2).map(w=>w==="gpt"?"GPT":w[0].toUpperCase()+w.slice(1)).join(" ")||m;
+const total=k=>sum(ai.models.map(m=>m[k])),agents=[...new Set(ai.models.map(m=>m.agent))].sort();
+const agentColor=a=>["var(--accent)","#b4b4b4","#6e6e6e"][Math.min(2,agents.indexOf(a))],agentName=a=>a==="claude"?"Claude Code":a[0].toUpperCase()+a.slice(1);
+function models(){
+ const by={};
+ for(const m of ai.models){const f=by[m.agent+family(m.model)]??={name:family(m.model),agent:m.agent,tokens:0,cost:0};f.tokens+=m.tokens;f.cost+=m.cost}
+ const all=Object.values(by).sort((a,b)=>b.tokens-a.tokens);
+ return all.map(f=>`<div class="row"><span>${f.name}</span><i style="width:${f.tokens/all[0].tokens*100}%;background:${agentColor(f.agent)}"></i><span>${mrd(f.tokens)}</span><span class="sub">$${n(f.cost)}</span></div>`).join("")}
+const legend=()=>agents.map(a=>`<i class="key" style="background:${agentColor(a)}"></i>${agentName(a)} ${n(sum(ai.models.filter(m=>m.agent===a).map(m=>m.tokens))/total("tokens")*100)} %`).join("");
+const dm=d=>`${+d.slice(8)}.${+d.slice(5,7)}.`;
+const [bd,bc]=Object.entries(g.days).sort((a,b)=>b[1]-a[1])[0];
+document.body.innerHTML=`<h1>Mein Code-Jahr ${year}</h1>
+<div class="heroes"><div><b>${n(g.commits)}</b><span class="sub">Commits</span></div>${h.commits?`<div><b>${n(h.commits+(h.prs||0)+(h.issues||0)+(h.reviews||0))}</b><span class="sub">mit Merges, PRs und Issues</span></div>`:""}</div>
+<div class="tiles">${tile(n(Object.keys(g.days).length),"aktive Tage")+tile(n(g.streak),"Tage am Stück")+(h.merged?tile(n(h.merged),"gemergte PRs"):"")+tile(n(bc),`am ${dm(bd)}`)}</div>
+<div class="card"><h2>Commits pro Tag</h2>${heat()}</div>
+<div class="card"><h2>Commits pro Monat</h2>${bars(g.months,M,()=>true,92)}</div>
+<div class="card"><h2>Commits nach Uhrzeit</h2>${bars(g.hours,g.hours.map((_,h)=>h%3?"":String(h)),i=>g.hours[i]===Math.max(...g.hours),48)}</div>
+${ai.models.length?`<div class="card"><h2>KI-Nutzung ${year}, hochgerechnet</h2>
+<div class="tiles" style="margin-bottom:6px;grid-template-columns:repeat(3,auto)">${tile("≈ "+mrd(rough(total("tokens")*ai.factor)),"Tokens")+tile("≈ $"+n(rough(total("cost")*ai.factor)),"zu API-Preisen")+tile(n(total("cached")/total("tokens")*100)+" %","aus dem Cache")}</div>
+<div class="head sub" style="margin-bottom:3px"><span>Gemessen seit ${dm(ai.since)}</span><span>${legend()}</span></div>
+${models()}
+<div class="note">Jahreswerte hochgerechnet aus Verbrauch und Commit-Größen seit ${dm(ai.since)}, übertragen auf alle Commits.</div></div>`:""}`;
+document.body.dataset.height=document.documentElement.scrollHeight;
+</script></body></html>
