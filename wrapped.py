@@ -15,9 +15,9 @@ CHROMES = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browse
 TEMPLATE = """\
 emails = [{email}]  # every address you commit with
 color = "#e76624"
-# First day your AI logs are complete. The rest of the year is estimated from commit sizes.
-# Default: the first day with any usage.
-# usage_since = {year}-11-01
+language = "en"  # any file in i18n/
+# First day your AI logs are complete; the time before is estimated from commit sizes. Found automatically, set it if that is wrong.
+# usage_since = {year}-01-01
 
 [github]  # host = login, as in `gh auth status`
 {github}
@@ -119,9 +119,20 @@ def git_stats(commits, year):
     return {"commits": len(times), "days": days, "streak": longest, "hours": [hours[h] for h in range(24)], "months": [months[m] for m in range(1, 13)]}
 
 
+def complete_since(days, year):
+    """First day with complete AI logs. Only Claude Code deletes old ones (after 30 days by default), leaving a few strays:
+    skip the oldest 1 % of its tokens to get past them."""
+    claude = sorted((d["period"], a["totalTokens"]) for d in days for a in d["agents"] if a["agent"] == "claude")
+    strays = sum(tokens for _, tokens in claude) / 100
+    for day, tokens in claude:
+        strays -= tokens
+        if strays < 0:
+            return day
+    return f"{year}-01-01"
+
+
 def ai_stats(days, commits, since):
     """Measured usage per agent and model from `since` on, and the factor that scales it to all commits by size."""
-    since = str(since or min((d["period"] for d in days if d["totalTokens"]), default=""))
     models = {}
     for agent in (a for d in days if d["period"] >= since for a in d["agents"]):
         for m in agent["modelBreakdowns"]:
@@ -144,11 +155,16 @@ def collect(config, year):
     commits = unique_commits([row for source in hosts + hubs for row in source["commits"]], year)
     if not commits:
         sys.exit(f"No commits by {', '.join(config['emails'])} in {year}: check {CONFIG}")
+    days = [day for h in hosts for day in h["usage"]]
     return {"year": year, "git": git_stats(commits, year), "github": sum((Counter(h["counts"]) for h in hubs), Counter()),
-            "ai": ai_stats([day for h in hosts for day in h["usage"]], commits, config.get("usage_since"))}
+            "ai": ai_stats(days, commits, str(config.get("usage_since") or complete_since(days, year)))}
 
 
-def draw(data):
+def draw(data, language):
+    texts = HERE / "i18n" / f"{language}.json"
+    if not texts.exists():
+        sys.exit(f"No texts for language {language!r}: copy i18n/en.json to {texts} and translate it.")
+    data |= {"language": language, "texts": json.loads(texts.read_text())}
     chrome = next(filter(None, map(shutil.which, CHROMES)), None) or sys.exit("Chrome or Chromium is needed to draw the image.")
     with tempfile.TemporaryDirectory(dir=".") as tmp:
         page = Path(tmp).resolve() / "card.html"
@@ -166,5 +182,5 @@ if __name__ == "__main__":
     args, config = parser.parse_args(), load_config()
     if not args.redraw:
         DATA.write_text(json.dumps(collect(config, args.year), indent=1))
-    draw(json.loads(DATA.read_text()) | {"color": config.get("color", "#e76624")})
+    draw(json.loads(DATA.read_text()) | {"color": config.get("color", "#e76624")}, config.get("language", "en"))
     print(IMAGE.resolve())

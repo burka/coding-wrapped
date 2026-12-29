@@ -1,0 +1,19 @@
+{
+  "title": "My year in code {year}",
+  "commits": "commits",
+  "contributions": "incl. merges, PRs and issues",
+  "activeDays": "active days",
+  "streak": "days in a row",
+  "mergedPrs": "merged PRs",
+  "bestDay": "on {date}",
+  "perDay": "Commits per day",
+  "perMonth": "Commits per month",
+  "perHour": "Commits by hour",
+  "ai": "AI usage {year}",
+  "aiEstimated": "AI usage {year}, estimated",
+  "tokens": "tokens",
+  "cost": "at API prices",
+  "cached": "from cache",
+  "measured": "Measured since {date}",
+  "note": "Year estimated from usage and commit sizes since {date}, applied to all commits."
+}

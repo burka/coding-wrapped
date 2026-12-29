@@ -1,4 +1,4 @@
-<!DOCTYPE html><html lang="de"><meta charset="utf-8"><title>Wrapped</title>
+<!DOCTYPE html><html><meta charset="utf-8"><title>Wrapped</title>
 <style>
 /* --accent comes from the config; everything else is yours to change here. */
 *{box-sizing:border-box;margin:0}
@@ -14,13 +14,15 @@ svg{display:block;width:100%}svg text{fill:#a8a8a8;font-size:14px}svg text.v{fil
 .head{display:flex;justify-content:space-between;align-items:baseline}
 .key{display:inline-block;width:11px;height:11px;border-radius:3px;margin:0 6px 0 14px}
 .row{display:grid;grid-template-columns:112px 1fr 66px 66px;gap:8px;align-items:center;height:18.5px;white-space:nowrap}
-.row i{display:block;height:12px;border-radius:0 4px 4px 0}.row span:nth-child(n+3){text-align:right}
+.row span:first-child{overflow:hidden;text-overflow:ellipsis}.row i{display:block;height:12px;border-radius:0 4px 4px 0}.row span:nth-child(n+3){text-align:right}
 .note{color:#a8a8a8;font-size:14px;margin-top:8px}
 </style><body><script>
-const {git:g,github:h,ai,year,color}=/*DATA*/, M=["Jan","Feb","Mär","Apr","Mai","Jun","Jul","Aug","Sep","Okt","Nov","Dez"];
+const {git:g,github:h,ai,year,color,language,texts}=/*DATA*/;
 const W=468;
-document.documentElement.style.setProperty("--accent",color);
-const n=x=>Math.round(x).toLocaleString("de-DE"), mrd=x=>(x<1e10?(x/1e9).toLocaleString("de-DE",{minimumFractionDigits:1,maximumFractionDigits:1}):n(x/1e9))+" Mrd.",rough=x=>Number(x.toPrecision(2)), sum=a=>a.reduce((x,y)=>x+y,0);
+document.documentElement.lang=language;document.documentElement.style.setProperty("--accent",color);
+const t=(key,values={})=>texts[key].replace(/{(\w+)}/g,(_,k)=>values[k]);
+const date=(iso,o={day:"numeric",month:"short"})=>new Date(iso).toLocaleDateString(language,{...o,timeZone:"UTC"}),M=[...Array(12)].map((_,m)=>date(Date.UTC(year,m,1),{month:"short"}));
+const n=x=>Math.round(x).toLocaleString(language),short=x=>x.toLocaleString(language,{notation:"compact",maximumSignificantDigits:2}),rough=x=>Number(x.toPrecision(2)),sum=a=>a.reduce((x,y)=>x+y,0);
 const tile=(v,l)=>`<div><b>${v}</b><span class="sub">${l}</span></div>`;
 // Vertical bars; labelled(i) says which carry their value.
 function bars(values,labels,labelled,H){
@@ -42,26 +44,26 @@ function heat(){
  return `<svg viewBox="0 0 ${W} ${18+14*tall}">${o}</svg>`}
 // Model versions are folded into their family: claude-opus-5-5 and -5-6 are both Claude Opus.
 const family=m=>m.split(/[-:]/).filter(w=>!/\d/.test(w)).slice(0,2).map(w=>w==="gpt"?"GPT":w[0].toUpperCase()+w.slice(1)).join(" ")||m;
-const total=k=>sum(ai.models.map(m=>m[k])),agents=[...new Set(ai.models.map(m=>m.agent))].sort();
+const total=k=>sum(ai.models.map(m=>m[k])),used=a=>sum(ai.models.filter(m=>m.agent===a).map(m=>m.tokens)),agents=[...new Set(ai.models.map(m=>m.agent))].sort((a,b)=>used(b)-used(a));
 const agentColor=a=>["var(--accent)","#b4b4b4","#6e6e6e"][Math.min(2,agents.indexOf(a))],agentName=a=>a==="claude"?"Claude Code":a[0].toUpperCase()+a.slice(1);
 function models(){
  const by={};
  for(const m of ai.models){const f=by[m.agent+family(m.model)]??={name:family(m.model),agent:m.agent,tokens:0,cost:0};f.tokens+=m.tokens;f.cost+=m.cost}
- const all=Object.values(by).sort((a,b)=>b.tokens-a.tokens);
- return all.map(f=>`<div class="row"><span>${f.name}</span><i style="width:${f.tokens/all[0].tokens*100}%;background:${agentColor(f.agent)}"></i><span>${mrd(f.tokens)}</span><span class="sub">$${n(f.cost)}</span></div>`).join("")}
-const legend=()=>agents.map(a=>`<i class="key" style="background:${agentColor(a)}"></i>${agentName(a)} ${n(sum(ai.models.filter(m=>m.agent===a).map(m=>m.tokens))/total("tokens")*100)} %`).join("");
-const dm=d=>`${+d.slice(8)}.${+d.slice(5,7)}.`;
+ const all=Object.values(by).filter(f=>f.tokens>=total("tokens")/1000).sort((a,b)=>b.tokens-a.tokens);
+ return all.map(f=>`<div class="row"><span>${f.name}</span><i style="width:${f.tokens/all[0].tokens*100}%;background:${agentColor(f.agent)}"></i><span>${short(f.tokens)}</span><span class="sub">$${n(f.cost)}</span></div>`).join("")}
+const legend=()=>agents.filter(a=>used(a)>=total("tokens")/200).map(a=>`<i class="key" style="background:${agentColor(a)}"></i>${agentName(a)} ${n(used(a)/total("tokens")*100)} %`).join("");
+const estimated=ai.factor>1.005,about=estimated?"≈ ":"";
 const [bd,bc]=Object.entries(g.days).sort((a,b)=>b[1]-a[1])[0];
-document.body.innerHTML=`<h1>Mein Code-Jahr ${year}</h1>
-<div class="heroes"><div><b>${n(g.commits)}</b><span class="sub">Commits</span></div>${h.commits?`<div><b>${n(h.commits+(h.prs||0)+(h.issues||0)+(h.reviews||0))}</b><span class="sub">mit Merges, PRs und Issues</span></div>`:""}</div>
-<div class="tiles">${tile(n(Object.keys(g.days).length),"aktive Tage")+tile(n(g.streak),"Tage am Stück")+(h.merged?tile(n(h.merged),"gemergte PRs"):"")+tile(n(bc),`am ${dm(bd)}`)}</div>
-<div class="card"><h2>Commits pro Tag</h2>${heat()}</div>
-<div class="card"><h2>Commits pro Monat</h2>${bars(g.months,M,()=>true,92)}</div>
-<div class="card"><h2>Commits nach Uhrzeit</h2>${bars(g.hours,g.hours.map((_,h)=>h%3?"":String(h)),i=>g.hours[i]===Math.max(...g.hours),48)}</div>
-${ai.models.length?`<div class="card"><h2>KI-Nutzung ${year}, hochgerechnet</h2>
-<div class="tiles" style="margin-bottom:6px;grid-template-columns:repeat(3,auto)">${tile("≈ "+mrd(rough(total("tokens")*ai.factor)),"Tokens")+tile("≈ $"+n(rough(total("cost")*ai.factor)),"zu API-Preisen")+tile(n(total("cached")/total("tokens")*100)+" %","aus dem Cache")}</div>
-<div class="head sub" style="margin-bottom:3px"><span>Gemessen seit ${dm(ai.since)}</span><span>${legend()}</span></div>
+document.body.innerHTML=`<h1>${t("title",{year})}</h1>
+<div class="heroes"><div><b>${n(g.commits)}</b><span class="sub">${t("commits")}</span></div>${h.commits?`<div><b>${n(h.commits+(h.prs||0)+(h.issues||0)+(h.reviews||0))}</b><span class="sub">${t("contributions")}</span></div>`:""}</div>
+<div class="tiles">${tile(n(Object.keys(g.days).length),t("activeDays"))+tile(n(g.streak),t("streak"))+(h.merged?tile(n(h.merged),t("mergedPrs")):"")+tile(n(bc),t("bestDay",{date:date(bd)}))}</div>
+<div class="card"><h2>${t("perDay")}</h2>${heat()}</div>
+<div class="card"><h2>${t("perMonth")}</h2>${bars(g.months,M,()=>true,92)}</div>
+<div class="card"><h2>${t("perHour")}</h2>${bars(g.hours,g.hours.map((_,h)=>h%3?"":String(h)),i=>g.hours[i]===Math.max(...g.hours),48)}</div>
+${ai.models.length?`<div class="card"><h2>${t(estimated?"aiEstimated":"ai",{year})}</h2>
+<div class="tiles" style="margin-bottom:6px;grid-template-columns:repeat(3,auto)">${tile(about+short(total("tokens")*ai.factor),t("tokens"))+tile(about+"$"+n(rough(total("cost")*ai.factor)),t("cost"))+tile(n(total("cached")/total("tokens")*100)+" %",t("cached"))}</div>
+<div class="head sub" style="margin-bottom:3px"><span>${t("measured",{date:date(ai.since)})}</span><span>${legend()}</span></div>
 ${models()}
-<div class="note">Jahreswerte hochgerechnet aus Verbrauch und Commit-Größen seit ${dm(ai.since)}, übertragen auf alle Commits.</div></div>`:""}`;
+${estimated?`<div class="note">${t("note",{date:date(ai.since)})}</div>`:""}</div>`:""}`;
 document.body.dataset.height=document.documentElement.scrollHeight;
 </script></body></html>
