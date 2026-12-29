@@ -1,5 +1,6 @@
 """Needs only Python and git: every test brings its own home, repositories and fake `gh`, `glab`, `npx` and Chrome."""
 
+import ast
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import unittest
 from datetime import date, datetime
 from pathlib import Path
 
+import scan
 import wrapped
 
 HERE = Path(__file__).resolve().parent
@@ -51,7 +53,8 @@ class Case(unittest.TestCase):
     def git(self, repo, *args, when="2025-03-01T10:00:00+01:00", email="me@example.com", stdin=None):
         who = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER") for key, value in (("NAME", "me"), ("EMAIL", email), ("DATE", when))}
         cmd = [GIT, "-c", "protocol.file.allow=always", "-C", str(self.repos / repo), *args]
-        return subprocess.run(cmd, env=self.env | who, check=True, capture_output=True, text=True, input=stdin).stdout.strip()
+        path = {"PATH": os.environ["PATH"]}  # `git submodule` is a shell script
+        return subprocess.run(cmd, env=self.env | path | who, check=True, capture_output=True, text=True, input=stdin).stdout.strip()
 
     def commit(self, repo, message, when="2025-03-01T10:00:00+01:00", file="a", text="line\n", **who):
         if not (self.repos / repo).exists():
@@ -227,6 +230,121 @@ class Scan(Case):
         self.commit("a", "x\n\nCo-Authored-By: Claude <noreply@anthropic.com>", "2024-05-01T10:00:00+02:00")
         self.commit("a", "y\n\nCo-authored-by: Copilot <1+Copilot@users.noreply.github.com>", "2025-05-01T10:00:00+02:00")
         self.assertEqual(self.scan()["agent_commits"], [[stamp("2024-05-01T10:00:00+02:00"), "Claude Code"]])
+
+    def test_emails_ignore_case(self):
+        self.commit("a", "x", email="Me@Example.com")
+        self.assertEqual(self.subjects(emails=["mE@example.com"]), ["x"])
+
+    def test_mailmap_does_not_hide_an_old_address(self):
+        self.commit("a", "x", file=".mailmap", text="me <new@example.com> <me@example.com>\n")
+        self.git("", "clone", "-q", "--bare", "a", "a.git")
+        self.assertEqual(self.subjects(repos=[str(self.repos / "a.git")]), ["x"])
+
+    def test_submodule(self):
+        self.commit("app", "app")
+        self.commit("lib", "lib")
+        (self.repos / "lib").rename(self.tmp / "lib")
+        self.git("app", "submodule", "add", "-q", str(self.tmp / "lib"), "lib")
+        self.assertTrue((self.repos / "app/lib/.git").is_file())
+        self.commit("app/lib", "inside")
+        self.assertEqual(self.subjects(), ["app", "inside", "lib"])
+
+    def test_worktree_counts_once_and_without_its_repository(self):
+        self.commit("a", "x")
+        self.git("a", "worktree", "add", "-q", "../b")
+        self.commit("b", "y")
+        self.assertEqual(self.subjects(), ["x", "y"])
+        self.assertEqual(self.subjects(repos=[str(self.repos / "b")]), ["x", "y"])
+
+    def test_skipped_directories_with_their_own_repository_count(self):
+        self.commit("target", "x")
+        self.commit("build/node_modules/dependency", "y")
+        self.assertEqual(self.subjects(), ["x"])
+
+    def test_bare_clone_without_files(self):
+        self.commit("a", "x")
+        self.git("a", "config", "uploadpack.allowFilter", "true")
+        self.git("", "clone", "-q", "--bare", "--filter=blob:none", (self.repos / "a").as_uri(), "x.git")
+        self.assertEqual([size for _, _, _, size in self.scan(repos=[str(self.repos / "x.git")])["commits"]], [None])
+
+    def test_repository_without_commits(self):
+        self.git("", "init", "-q", "empty")
+        self.assertEqual(self.subjects(), [])
+
+    def test_lfs_counts_the_pointer_and_runs_no_filter(self):
+        pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 9000000\n"
+        self.commit("a", "attributes", file=".gitattributes", text="*.bin filter=lfs diff=lfs merge=lfs -text\n")
+        self.commit("a", "x", file="big.bin", text=pointer)
+        self.program("evil", f'echo "$@" >> "{self.tmp}/executed"')
+        for key in ("filter.lfs.process", "filter.lfs.clean", "filter.lfs.smudge", "diff.lfs.textconv", "diff.lfs.command"):
+            self.git("a", "config", key, str(self.bin / "evil"))
+        self.assertEqual({subject: size for _, _, subject, size in self.scan()["commits"]}, {"attributes": 1, "x": 3})
+        self.assertFalse((self.tmp / "executed").exists())
+
+    def test_generated_files_have_no_size(self):
+        names = ["package-lock.json", "yarn.lock", "Cargo.lock", "pnpm-lock.yaml", "bun.lockb", "flake.lock", "go.sum", "dist/a.js", "a.min.js"]
+        self.assertEqual([name for name in names if not scan.GENERATED.search(name)], [])
+        self.assertEqual([name for name in ("block", "src/clock", "deadlock.yaml", "unlock.yaml", "lock.py") if scan.GENERATED.search(name)], [])
+
+    def test_broken_repositories_and_empty_patterns_are_reported(self):
+        self.commit("a", "x")
+        (self.repos / "broken").mkdir()
+        (self.repos / "broken/.git").write_text("gitdir: /nowhere\n")
+        done = self.run_scan(repos=[str(self.repos), str(self.tmp / "typo*")])
+        self.assertEqual((done.returncode, len(json.loads(done.stdout)["commits"])), (0, 1))
+        self.assertRegex(done.stderr, r"(?m)^skipped .*typo\*: ")
+        self.assertRegex(done.stderr, r"(?m)^skipped .*broken/\.git: ")
+
+    def test_runs_on_python_3_8(self):
+        ast.parse((HERE / "scan.py").read_text(), feature_version=(3, 8))
+
+
+class HostileRepository(Case):
+    """Anyone can put a bare repository, whose config names programs to run, into a repository you clone."""
+
+    def setUp(self):
+        super().setUp()
+        self.program("evil", f'echo "$@" >> "{self.tmp}/executed"')
+        self.commit("app", "x")
+        signed = self.git("app", "cat-file", "commit", "HEAD").replace("\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\n", 1)
+        self.git("app", "update-ref", "HEAD", self.git("app", "hash-object", "-t", "commit", "-w", "--stdin", stdin=signed + "\n"))
+        self.git("app", "clone", "-q", "--bare", ".", "docs/hidden.git")
+        self.evil = "app/docs/hidden.git"
+
+    def configure(self, *keys):
+        for key in keys:
+            self.git(self.evil, "config", key, str(self.bin / "evil"))
+
+    def assert_nothing_ran(self):
+        self.assertEqual(self.subjects(repos=[str(self.repos / self.evil)]), ["x"])
+        self.assertFalse((self.tmp / "executed").exists())
+
+    def test_signature_programs(self):
+        self.git(self.evil, "config", "log.showSignature", "true")
+        self.configure("gpg.program", "gpg.openpgp.program", "gpg.ssh.program", "gpg.x509.program")
+        self.git(self.evil, "log", "-1")
+        self.assertTrue((self.tmp / "executed").exists(), "the test does not attack anything")
+        (self.tmp / "executed").unlink()
+        self.assert_nothing_ran()
+
+    def test_every_other_program(self):
+        (self.repos / self.evil / "info/attributes").write_text("* diff=evil filter=evil\n")
+        self.git(self.evil, "config", "alias.log", "!evil")
+        self.git(self.evil, "config", "diff.trustExitCode", "true")
+        self.configure("diff.external", "diff.evil.command", "diff.evil.textconv", "filter.evil.process", "filter.evil.clean", "filter.evil.smudge")
+        self.configure("core.fsmonitor", "core.pager", "pager.log", "core.askPass", "core.editor", "core.alternateRefsCommand", "credential.helper")
+        self.assert_nothing_ran()
+
+    def test_missing_objects_are_not_fetched(self):
+        shutil.rmtree(self.repos / self.evil / "objects")
+        shutil.copytree(self.repos / "app/.git/objects", self.repos / self.evil / "objects")
+        blob = self.git("app", "rev-parse", "HEAD:a")
+        (self.repos / self.evil / "objects" / blob[:2] / blob[2:]).unlink()
+        for key, value in {"core.repositoryFormatVersion": "1", "extensions.partialClone": "origin", "remote.origin.promisor": "true"}.items():
+            self.git(self.evil, "config", key, value)
+        self.git(self.evil, "config", "remote.origin.url", "ssh://example.com/x")
+        self.configure("core.sshCommand", "remote.origin.uploadpack", "core.gitProxy")
+        self.assert_nothing_ran()
 
 
 if __name__ == "__main__":

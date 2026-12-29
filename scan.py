@@ -14,7 +14,7 @@ from datetime import date, timedelta
 
 SKIP = {"node_modules", "target", "snap", ".cache", ".cargo", ".rustup", ".npm", ".bun", ".local", ".git"}
 MAX_DEPTH = 8
-GENERATED = re.compile(r"(^|/)(node_modules|vendor|dist|build|target)/|lock(\.json|\.yaml|b)?$|go\.sum$|\.(min\.\w+|map|snap|svg|csv|jsonl?)$")
+GENERATED = re.compile(r"(^|/)(node_modules|vendor|dist|build|target)/|[._-]lock(\.json|\.yaml|b)?$|go\.sum$|\.(min\.\w+|map|snap|svg|csv|jsonl?)$")
 
 # What coding agents leave in the commits they help with.
 MARKS = {
@@ -32,14 +32,26 @@ def expand(patterns):
     return sorted({path for p in patterns for path in glob.glob(os.path.expanduser(p))})
 
 
+def skipped(what, why):
+    print(f"skipped {what}: {' '.join(why.split())}", file=sys.stderr)
+
+
+def shared_git_dir(file):
+    """Where the `.git` file of a submodule or worktree leads; all worktrees share one repository, which needs reading only once."""
+    done = subprocess.run(["git", "--git-dir", file, "rev-parse", "--git-common-dir"], check=False, capture_output=True, text=True)
+    return os.path.realpath(done.stdout.strip()) if done.returncode == 0 else file
+
+
 def git_dirs(root):
     for path, dirs, files in os.walk(root):
         if ".git" in dirs:
             yield os.path.join(path, ".git")
+        if ".git" in files:
+            yield shared_git_dir(os.path.join(path, ".git"))
         if path.endswith(".git") and "HEAD" in files and "objects" in dirs:  # bare repository
             yield path
         too_deep = path[len(root) :].count("/") >= MAX_DEPTH
-        dirs[:] = [] if too_deep else [d for d in dirs if d not in SKIP]
+        dirs[:] = [] if too_deep else [d for d in dirs if d not in SKIP or os.path.exists(os.path.join(path, d, ".git"))]
 
 
 def changed_lines(numstat):
@@ -47,36 +59,47 @@ def changed_lines(numstat):
     return sum(int(added) + int(deleted) for added, deleted, path in rows if added != "-" and not GENERATED.search(path))
 
 
-def own_commits(git_dir, emails, *options):
-    """(hash, author time, subject, rest of the output) from all branches, whether or not the repository has a remote."""
-    log = subprocess.run(
-        ["git", "--git-dir", git_dir, "log", "--branches", "--remotes", "--no-merges", "--fixed-strings", *(f"--author=<{e}>" for e in emails), *options],
+def git_log(git_dir, emails, *options):
+    """Own commits from all branches, whether or not the repository has a remote."""
+    # The config of a repository can come from strangers and name programs to run: for signatures, for diffs and for fetching what is missing.
+    safe = ["--no-show-signature", "--no-ext-diff", "--no-textconv", "--no-mailmap"]
+    authors = ["--fixed-strings", "--regexp-ignore-case", *(f"--author=<{e}>" for e in emails)]
+    return subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "--git-dir", git_dir, "log", *safe, "--branches", "--remotes", "--no-merges", *authors, *options],
         check=False,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
-        env=os.environ | {"GIT_NO_LAZY_FETCH": "1"},
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},  # the second is for git before 2.45
     )
-    if log.returncode:
-        print(f"skipped {git_dir}: {log.stderr.strip()}", file=sys.stderr)
+
+
+def own_commits(log, emails):
+    """(hash, author time, subject, rest of the output)"""
     for record in log.stdout.split("\0")[1:]:
         head, _, rest = record.partition("\n")
         sha, stamp, email, subject = head.split("\t", 3)
-        if email in emails:
+        if email.lower() in emails:
             yield sha, int(stamp), subject, rest
 
 
 def commits(git_dir, start, emails):
-    """[hash, author time, subject, changed lines]"""
+    """[hash, author time, subject, changed lines], without lines if the clone has no files (git clone --filter=blob:none)."""
     # Two days earlier because of time zones; wrapped.py knows the exact period.
-    since = f"--since={date.fromisoformat(start) - timedelta(2)}T00:00:00"
-    found = own_commits(git_dir, emails, since, "--numstat", "--no-renames", "--format=%x00%H%x09%at%x09%ae%x09%s")
-    return [(sha, stamp, subject, changed_lines(numstat)) for sha, stamp, subject, numstat in found]
+    options = [f"--since={date.fromisoformat(start) - timedelta(2)}T00:00:00", "--no-renames", "--format=%x00%H%x09%at%x09%ae%x09%s"]
+    log = git_log(git_dir, emails, *options, "--numstat")
+    sized = log.returncode == 0
+    if not sized:
+        log = git_log(git_dir, emails, *options)
+    if log.returncode:
+        skipped(git_dir, log.stderr)
+    return [(sha, stamp, subject, changed_lines(numstat) if sized else None) for sha, stamp, subject, numstat in own_commits(log, emails)]
 
 
 def agent_commits(git_dir, emails):
     """[author time, agent] of the first commit marked by a coding agent, in any year; empty if there is none."""
-    found = own_commits(git_dir, emails, "--regexp-ignore-case", *(f"--grep={mark}" for mark in MARKS), "--format=%x00%H%x09%at%x09%ae%x09%s%n%b")
+    log = git_log(git_dir, emails, *(f"--grep={mark}" for mark in MARKS), "--format=%x00%H%x09%at%x09%ae%x09%s%n%b")
+    found = own_commits(log, emails)
     return sorted((stamp, next(agent for mark, agent in MARKS.items() if mark in f"{subject}\n{body}".lower())) for _, stamp, subject, body in found)[:1]
 
 
@@ -107,11 +130,15 @@ def usage(start, end, agents):
 
 
 def main(job):
+    emails = [email.lower() for email in job["emails"]]
+    for pattern in job["repos"]:
+        if not expand([pattern]):
+            skipped(pattern, "no such directory")
     with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
         ai = pool.submit(usage, job["start"], job["end"], job["agents"])
         found = sorted({g for root in expand(job["repos"]) for g in git_dirs(root)})
-        marked = pool.map(lambda g: agent_commits(g, job["emails"]), found)
-        rows = [row for repo in pool.map(lambda g: commits(g, job["start"], job["emails"]), found) for row in repo]
+        marked = pool.map(lambda g: agent_commits(g, emails), found)
+        rows = [row for repo in pool.map(lambda g: commits(g, job["start"], emails), found) for row in repo]
         first = [c for repo in marked for c in repo]
         print(json.dumps({"commits": rows, "usage": ai.result(), "agent_commits": first, "first_prompts": list(first_prompts(job["agents"]))}))
 
