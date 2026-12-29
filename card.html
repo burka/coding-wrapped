@@ -15,9 +15,9 @@ svg{display:block;width:100%}svg text{fill:#a8a8a8;font-size:14px}svg text.v{fil
 .key{display:inline-block;width:11px;height:11px;border-radius:3px;margin:0 6px 0 14px}
 .row{display:grid;grid-template-columns:112px 1fr 66px 66px;gap:8px;align-items:center;height:18.5px;white-space:nowrap}
 .row span:first-child{overflow:hidden;text-overflow:ellipsis}.row i{display:block;height:12px;border-radius:0 4px 4px 0}.row span:nth-child(n+3){text-align:right}
-.note{color:#a8a8a8;font-size:14px;margin-top:8px}
+.note{color:#a8a8a8;font-size:14px;margin-top:8px}.first{text-align:center;margin-top:12px}
 </style><body><script>
-const {git:g,github:h,ai,year,color,language,texts}=/*DATA*/;
+const {git:g,github:h,ai,first,year,color,language,texts}=/*DATA*/;
 const W=468;
 document.documentElement.lang=language;document.documentElement.style.setProperty("--accent",color);
 const t=(key,values={})=>texts[key].replace(/{(\w+)}/g,(_,k)=>values[k]);
@@ -66,6 +66,7 @@ ${ai.models.length?`<div class="card"><h2>${t(estimated?"aiEstimated":"ai",{year
 <div class="tiles" style="margin-bottom:6px;grid-template-columns:repeat(3,auto)">${tile(about+short(total("tokens")*ai.factor),t("tokens"))+tile(about+"$"+n(rough(total("cost")*ai.factor)),t("cost"))+tile(n(total("cached")/total("tokens")*100)+" %",t("cached"))}</div>
 <div class="head sub" style="margin-bottom:3px"><span>${t("measured",{date:date(ai.since)})}</span><span>${legend()}</span></div>
 ${models()}
-${estimated?`<div class="note">${t("note",{date:date(ai.since)})}</div>`:""}</div>`:""}`;
+${estimated?`<div class="note">${t("note",{date:date(ai.since)})}</div>`:""}</div>`:""}
+${first?`<div class="note first">${t("first",{agent:first.agent,date:date(first.day,{day:"numeric",month:"long",year:"numeric"})})}</div>`:""}`;
 document.body.dataset.height=document.documentElement.scrollHeight;
 </script></body></html>

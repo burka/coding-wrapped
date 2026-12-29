@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws your coding year (git, GitHub, AI agents, any number of machines) as one phone-sized PNG."""
+"""Draws your coding year (git from any server, GitHub extras, AI agents, any number of machines) as one phone-sized PNG."""
 import argparse, json, os, re, shlex, shutil, subprocess, sys, tempfile, tomllib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -16,9 +16,12 @@ TEMPLATE = """\
 emails = [{email}]  # every address you commit with
 color = "#e76624"
 language = "en"  # any file in i18n/
-# First day your AI logs are complete; the time before is estimated from commit sizes. Found automatically, set it if that is wrong.
+first_agent_commit = true  # show the day of your first commit with a coding agent
+# First day your AI logs are complete; the time before, back to your first use of an agent, is estimated from commit sizes.
+# Found automatically, set it if that is wrong.
 # usage_since = {year}-01-01
 
+# Optional extras: pull requests, issues, reviews and repositories you have not cloned. Clones count from any git server.
 [github]  # host = login, as in `gh auth status`
 {github}
 
@@ -59,7 +62,7 @@ def load_config():
 def scan(name, host, year, emails):
     args = ["python3", "-", json.dumps([year, emails, host.get("repos", []), host.get("agents", {})])]
     done = run(args if name == "local" else ["ssh", "-C", "-o", "BatchMode=yes", name, shlex.join(args)], input=(HERE / "scan.py").read_text())
-    for line in done.stderr.splitlines():
+    for line in dict.fromkeys(done.stderr.splitlines()):
         if line.startswith("skipped"):
             print(f"{name}: {line}", file=sys.stderr)
     return json.loads(done.stdout)
@@ -99,6 +102,10 @@ def github(host, login, year):
     return {"commits": [(stamp, subject, None) for stamp, subject, merge in rows if not merge], "counts": counts | {"commits": len(rows)}}
 
 
+def local_day(stamp):
+    return datetime.fromtimestamp(stamp).date().isoformat()
+
+
 def unique_commits(rows, year):
     """Changed lines by (author time, subject), which survives rebases and extra clones. None = only GitHub knows it."""
     unique = {}
@@ -121,18 +128,18 @@ def git_stats(commits, year):
 
 def complete_since(days, year):
     """First day with complete AI logs. Only Claude Code deletes old ones (after 30 days by default), leaving a few strays:
-    skip the oldest 1 % of its tokens to get past them."""
+    skip the oldest 1 % of its tokens to get past them, but not the last 30 days."""
     claude = sorted((d["period"], a["totalTokens"]) for d in days for a in d["agents"] if a["agent"] == "claude")
     strays = sum(tokens for _, tokens in claude) / 100
     for day, tokens in claude:
         strays -= tokens
         if strays < 0:
-            return day
+            return min(day, (date.today() - timedelta(30)).isoformat())
     return f"{year}-01-01"
 
 
-def ai_stats(days, commits, since):
-    """Measured usage per agent and model from `since` on, and the factor that scales it to all commits by size."""
+def ai_stats(days, commits, start, since):
+    """Measured usage per agent and model from `since` on, and the factor that scales it to all commits from `start` on by size."""
     models = {}
     for agent in (a for d in days if d["period"] >= since for a in d["agents"]):
         for m in agent["modelBreakdowns"]:
@@ -141,9 +148,9 @@ def ai_stats(days, commits, since):
             total["tokens"] += m["inputTokens"] + m["outputTokens"] + m["cacheReadTokens"] + m["cacheCreationTokens"]
             total["cost"] += m["cost"]
     typical = median([n for n in commits.values() if n is not None] or [1])
-    sizes = [(datetime.fromtimestamp(stamp).date().isoformat(), min(typical if n is None else n, MAX_LINES)) for (stamp, _), n in commits.items()]
+    sizes = [(local_day(stamp), min(typical if n is None else n, MAX_LINES)) for (stamp, _), n in commits.items()]
     measured = sum(n for day, n in sizes if day >= since)
-    return {"since": since, "models": [m for m in models.values() if m["tokens"]], "factor": sum(n for _, n in sizes) / measured if measured else 1}
+    return {"since": since, "models": [m for m in models.values() if m["tokens"]], "factor": sum(n for day, n in sizes if day >= start) / measured if measured else 1}
 
 
 def collect(config, year):
@@ -156,8 +163,14 @@ def collect(config, year):
     if not commits:
         sys.exit(f"No commits by {', '.join(config['emails'])} in {year}: check {CONFIG}")
     days = [day for h in hosts for day in h["usage"]]
+    first = min((c for h in hosts for c in h["agent_commits"]), default=None)
+    # Nobody used an agent before the first trace of one, so nothing is estimated for that time.
+    traces = [*(c[0] for h in hosts for c in h["agent_commits"]), *(stamp for h in hosts for stamp in h["first_prompts"])]
+    start = max(f"{year}-01-01", min([*map(local_day, traces), *(d["period"] for d in days)], default=""))
+    since = str(config.get("usage_since") or max(start, complete_since(days, year)))
     return {"year": year, "git": git_stats(commits, year), "github": sum((Counter(h["counts"]) for h in hubs), Counter()),
-            "ai": ai_stats(days, commits, str(config.get("usage_since") or complete_since(days, year)))}
+            "ai": ai_stats(days, commits, min(start, since), since),
+            "first": {"day": local_day(first[0]), "agent": first[1]} if first and local_day(first[0]) <= f"{year}-12-31" else None}
 
 
 def draw(data, language):
@@ -182,5 +195,8 @@ if __name__ == "__main__":
     args, config = parser.parse_args(), load_config()
     if not args.redraw:
         DATA.write_text(json.dumps(collect(config, args.year), indent=1))
-    draw(json.loads(DATA.read_text()) | {"color": config.get("color", "#e76624")}, config.get("language", "en"))
+    data = json.loads(DATA.read_text()) | {"color": config.get("color", "#e76624")}
+    if not config.get("first_agent_commit", True):
+        data["first"] = None
+    draw(data, config.get("language", "en"))
     print(IMAGE.resolve())

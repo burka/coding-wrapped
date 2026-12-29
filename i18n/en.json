@@ -15,5 +15,6 @@
   "cost": "at API prices",
   "cached": "from cache",
   "measured": "Measured since {date}",
-  "note": "Year estimated from usage and commit sizes since {date}."
+  "note": "Year estimated from usage and commit sizes since {date}.",
+  "first": "First commit with {agent}: {date}"
 }

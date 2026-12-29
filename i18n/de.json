@@ -15,5 +15,6 @@
   "cost": "zu API-Preisen",
   "cached": "aus dem Cache",
   "measured": "Gemessen seit {date}",
-  "note": "Hochgerechnet aus Verbrauch und Commit-Größen seit {date}"
+  "note": "Hochgerechnet aus Verbrauch und Commit-Größen seit {date}",
+  "first": "Erster Commit mit {agent}: {date}"
 }
