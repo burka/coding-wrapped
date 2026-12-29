@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
 """Draws your coding year (git from any server, GitHub extras, AI agents, any number of machines) as one phone-sized PNG."""
-import argparse, json, os, re, shlex, shutil, subprocess, sys, tempfile, tomllib
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -38,7 +48,7 @@ agents = {{ CLAUDE_CONFIG_DIR = ["~/.claude*/", "~/.config/claude/"] }}
 
 
 def run(cmd, **kw):
-    done = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    done = subprocess.run(cmd, capture_output=True, text=True, check=False, **kw)
     if done.returncode:
         sys.exit(f"failed: {shlex.join(map(str, cmd))[:200]}\n{done.stderr.strip()}")
     return done
@@ -46,12 +56,17 @@ def run(cmd, **kw):
 
 def load_config():
     if not CONFIG.exists():
-        email = subprocess.run(["git", "config", "--global", "user.email"], capture_output=True, text=True).stdout.strip()
-        status = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True) if shutil.which("gh") else None
+        email = subprocess.run(["git", "config", "--global", "user.email"], capture_output=True, text=True, check=False).stdout.strip()
+        status = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, check=False) if shutil.which("gh") else None
         logins = re.findall(r"Logged in to (\S+) account (\S+)", status.stdout + status.stderr) if status else []
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG.write_text(TEMPLATE.format(email=json.dumps(email) if email else "", year=date.today().year,
-                                          github="\n".join(f'"{host}" = "{login}"' for host, login in dict(logins).items())))
+        CONFIG.write_text(
+            TEMPLATE.format(
+                email=json.dumps(email) if email else "",
+                year=date.today().year,
+                github="\n".join(f'"{host}" = "{login}"' for host, login in dict(logins).items()),
+            )
+        )
         print(f"Created {CONFIG}: add more machines and addresses there.")
     config = tomllib.loads(CONFIG.read_text())
     if not config["emails"]:
@@ -70,7 +85,7 @@ def scan(name, host, year, emails):
 
 def gh(host, path):
     """Body and number of the last page; empty for empty or vanished repositories."""
-    done = subprocess.run(["gh", "api", "-i", "--hostname", host, path], capture_output=True, text=True)
+    done = subprocess.run(["gh", "api", "-i", "--hostname", host, path], capture_output=True, text=True, check=False)
     if done.returncode:
         if re.search("HTTP (404|409|451)", done.stderr):
             return [], 1
@@ -83,21 +98,32 @@ def gh(host, path):
 def github(host, login, year):
     """Commits on default branches, cloned or not, plus the number of pull requests, issues and reviews."""
     span = f"created:{year}-01-01..{year}-12-31"
-    queries = {"prs": f"author:{login} is:pr {span}", "merged": f"author:{login} is:pr is:merged {span}",
-               "issues": f"author:{login} is:issue {span}", "reviews": f"reviewed-by:{login} -author:{login} is:pr {span}"}
+    queries = {
+        "prs": f"author:{login} is:pr {span}",
+        "merged": f"author:{login} is:pr is:merged {span}",
+        "issues": f"author:{login} is:issue {span}",
+        "reviews": f"reviewed-by:{login} -author:{login} is:pr {span}",
+    }
     with ThreadPoolExecutor(8) as pool:  # stays below GitHub's secondary rate limits
+
         def pages(paths):
             """All pages of all paths."""
             paths = [f"{p}&per_page=100" for p in paths]
             firsts = list(pool.map(lambda p: gh(host, p), paths))
-            rest = [f"{p}&page={n}" for p, (_, last) in zip(paths, firsts) for n in range(2, last + 1)]
+            rest = [f"{p}&page={n}" for p, (_, last) in zip(paths, firsts, strict=True) for n in range(2, last + 1)]
             return [item for body, _ in [*firsts, *pool.map(lambda p: gh(host, p), rest)] for item in body]
 
         counts = {k: gh(host, "search/issues?q=" + q.replace(" ", "+"))[0]["total_count"] for k, q in queries.items()}
         repos = [r["full_name"] for r in pages(["user/repos?sort=pushed"]) if (r["pushed_at"] or "") >= str(year)]
         found = pages([f"repos/{r}/commits?author={login}&since={year}-01-01T00:00:00Z" for r in repos])
-    rows = [(int(datetime.fromisoformat(c["commit"]["author"]["date"]).timestamp()),
-             " ".join(c["commit"]["message"].strip().split("\n\n")[0].splitlines()), len(c["parents"]) > 1) for c in found]
+    rows = [
+        (
+            int(datetime.fromisoformat(c["commit"]["author"]["date"]).timestamp()),
+            " ".join(c["commit"]["message"].strip().split("\n\n")[0].splitlines()),
+            len(c["parents"]) > 1,
+        )
+        for c in found
+    ]
     rows = [row for row in rows if datetime.fromtimestamp(row[0]).year == year]
     return {"commits": [(stamp, subject, None) for stamp, subject, merge in rows if not merge], "counts": counts | {"commits": len(rows)}}
 
@@ -150,7 +176,11 @@ def ai_stats(days, commits, start, since):
     typical = median([n for n in commits.values() if n is not None] or [1])
     sizes = [(local_day(stamp), min(typical if n is None else n, MAX_LINES)) for (stamp, _), n in commits.items()]
     measured = sum(n for day, n in sizes if day >= since)
-    return {"since": since, "models": [m for m in models.values() if m["tokens"]], "factor": sum(n for day, n in sizes if day >= start) / measured if measured else 1}
+    return {
+        "since": since,
+        "models": [m for m in models.values() if m["tokens"]],
+        "factor": sum(n for day, n in sizes if day >= start) / measured if measured else 1,
+    }
 
 
 def collect(config, year):
@@ -168,9 +198,13 @@ def collect(config, year):
     traces = [*(c[0] for h in hosts for c in h["agent_commits"]), *(stamp for h in hosts for stamp in h["first_prompts"])]
     start = max(f"{year}-01-01", min([*map(local_day, traces), *(d["period"] for d in days)], default=""))
     since = str(config.get("usage_since") or max(start, complete_since(days, year)))
-    return {"year": year, "git": git_stats(commits, year), "github": sum((Counter(h["counts"]) for h in hubs), Counter()),
-            "ai": ai_stats(days, commits, min(start, since), since),
-            "first": {"day": local_day(first[0]), "agent": first[1]} if first and local_day(first[0]) <= f"{year}-12-31" else None}
+    return {
+        "year": year,
+        "git": git_stats(commits, year),
+        "github": sum((Counter(h["counts"]) for h in hubs), Counter()),
+        "ai": ai_stats(days, commits, min(start, since), since),
+        "first": {"day": local_day(first[0]), "agent": first[1]} if first and local_day(first[0]) <= f"{year}-12-31" else None,
+    }
 
 
 def draw(data, language):

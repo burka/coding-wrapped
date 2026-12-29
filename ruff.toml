@@ -1,0 +1,6 @@
+line-length = 160
+target-version = "py311"
+per-file-target-version = { "scan.py" = "py38" }  # runs on other machines, whose Python can be older
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "PLW1510"]
