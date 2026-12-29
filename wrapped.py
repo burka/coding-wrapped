@@ -74,8 +74,13 @@ def load_config():
     return config
 
 
-def scan(name, host, year, emails):
-    args = ["python3", "-", json.dumps([year, emails, host.get("repos", []), host.get("agents", {})])]
+def period(year, today):
+    return (date(year, 1, 1), date(year, 12, 31)) if year else (today - timedelta(364), today)
+
+
+def scan(name, host, start, end, emails):
+    job = {"start": str(start), "end": str(end), "emails": emails, "repos": host.get("repos", []), "agents": host.get("agents", {}), "usage": True}
+    args = ["python3", "-", json.dumps(job)]
     done = run(args if name == "local" else ["ssh", "-C", "-o", "BatchMode=yes", name, shlex.join(args)], input=(HERE / "scan.py").read_text())
     for line in dict.fromkeys(done.stderr.splitlines()):
         if line.startswith("skipped"):
@@ -95,9 +100,9 @@ def gh(host, path):
     return json.loads(body), int(last[1]) if last else 1
 
 
-def github(host, login, year):
+def github(host, login, start, end):
     """Commits on default branches, cloned or not, plus the number of pull requests, issues and reviews."""
-    span = f"created:{year}-01-01..{year}-12-31"
+    span = f"created:{start}..{end}"
     queries = {
         "prs": f"author:{login} is:pr {span}",
         "merged": f"author:{login} is:pr is:merged {span}",
@@ -114,54 +119,67 @@ def github(host, login, year):
             return [item for body, _ in [*firsts, *pool.map(lambda p: gh(host, p), rest)] for item in body]
 
         counts = {k: gh(host, "search/issues?q=" + q.replace(" ", "+"))[0]["total_count"] for k, q in queries.items()}
-        repos = [r["full_name"] for r in pages(["user/repos?sort=pushed"]) if (r["pushed_at"] or "") >= str(year)]
-        found = pages([f"repos/{r}/commits?author={login}&since={year}-01-01T00:00:00Z" for r in repos])
+        repos = [r["full_name"] for r in pages(["user/repos?sort=pushed"]) if (r["pushed_at"] or "") >= str(start)]
+        found = pages([f"repos/{r}/commits?author={login}&since={start - timedelta(2)}T00:00:00Z" for r in repos])
     rows = [
         (
+            c["sha"],
             int(datetime.fromisoformat(c["commit"]["author"]["date"]).timestamp()),
             " ".join(c["commit"]["message"].strip().split("\n\n")[0].splitlines()),
             len(c["parents"]) > 1,
         )
         for c in found
     ]
-    rows = [row for row in rows if datetime.fromtimestamp(row[0]).year == year]
-    return {"commits": [(stamp, subject, None) for stamp, subject, merge in rows if not merge], "counts": counts | {"commits": len(rows)}}
+    rows = [row for row in rows if str(start) <= local_day(row[1]) <= str(end)]
+    return {
+        "commits": [(sha, stamp, subject, None) for sha, stamp, subject, merge in rows if not merge],
+        "shas": {row[0] for row in rows},
+        "counts": counts,
+        "name": "GitHub",
+    }
 
 
 def local_day(stamp):
     return datetime.fromtimestamp(stamp).date().isoformat()
 
 
-def unique_commits(rows, year):
-    """Changed lines by (author time, subject), which survives rebases and extra clones. None = only GitHub knows it."""
-    unique = {}
-    for stamp, subject, lines in rows:
-        if datetime.fromtimestamp(stamp).year == year:
-            # A shallow clone shows its oldest commit as adding everything, so the smallest size is the real one.
-            unique[stamp, subject] = min((n for n in (unique.get((stamp, subject)), lines) if n is not None), default=None)
-    return unique
+def unique_commits(rows, start, end):
+    """Changed lines by (author time, subject). The same hash is the same commit, whatever a forge did to its subject; the same time
+    and subject is a rebased or cherry-picked copy. None = size unknown."""
+    known = {}  # hash or (time, subject) -> (name, all its keys, size)
+    for sha, stamp, subject, size in rows:
+        if str(start) <= local_day(stamp) <= str(end):
+            name, keys = (stamp, subject), {sha, (stamp, subject)}
+            for old_name, old_keys, old_size in [known[key] for key in (name, sha) if key in known]:
+                name, keys = old_name, keys | old_keys
+                # A shallow clone shows its oldest commit as adding everything, so the smallest size is the real one.
+                size = min((n for n in (size, old_size) if n is not None), default=None)
+            known |= dict.fromkeys(keys, (name, keys, size))
+    return {name: size for name, _, size in known.values()}
 
 
-def git_stats(commits, year):
+def git_stats(commits, start, end):
     times = [datetime.fromtimestamp(stamp) for stamp, _ in commits]
-    days, hours, months = Counter(t.date().isoformat() for t in times), Counter(t.hour for t in times), Counter(t.month for t in times)
+    days, hours, months = Counter(str(t.date()) for t in times), Counter(t.hour for t in times), Counter(f"{t:%Y-%m}" for t in times)
+    period_days = [str(start + timedelta(i)) for i in range((end - start).days + 1)]
     longest = streak = 0
-    for i in range(366):
-        streak = streak + 1 if (date(year, 1, 1) + timedelta(i)).isoformat() in days else 0
+    for day in period_days:
+        streak = streak + 1 if day in days else 0
         longest = max(longest, streak)
-    return {"commits": len(times), "days": days, "streak": longest, "hours": [hours[h] for h in range(24)], "months": [months[m] for m in range(1, 13)]}
+    by_month = {month: months[month] for month in dict.fromkeys(day[:7] for day in period_days)}
+    return {"commits": len(times), "days": days, "streak": longest, "hours": [hours[h] for h in range(24)], "months": by_month}
 
 
-def complete_since(days, year):
-    """First day with complete AI logs. Only Claude Code deletes old ones (after 30 days by default), leaving a few strays:
+def complete_since(days, start, today):
+    """First day with complete AI logs of one host. Only Claude Code deletes old ones (after 30 days by default), leaving a few strays:
     skip the oldest 1 % of its tokens to get past them, but not the last 30 days."""
     claude = sorted((d["period"], a["totalTokens"]) for d in days for a in d["agents"] if a["agent"] == "claude")
     strays = sum(tokens for _, tokens in claude) / 100
     for day, tokens in claude:
         strays -= tokens
         if strays < 0:
-            return min(day, (date.today() - timedelta(30)).isoformat())
-    return f"{year}-01-01"
+            return min(day, str(today - timedelta(30)))
+    return str(start)
 
 
 def ai_stats(days, commits, start, since):
@@ -175,36 +193,49 @@ def ai_stats(days, commits, start, since):
             total["cost"] += m["cost"]
     typical = median([n for n in commits.values() if n is not None] or [1])
     sizes = [(local_day(stamp), min(typical if n is None else n, MAX_LINES)) for (stamp, _), n in commits.items()]
-    measured = sum(n for day, n in sizes if day >= since)
-    return {
-        "since": since,
-        "models": [m for m in models.values() if m["tokens"]],
-        "factor": sum(n for day, n in sizes if day >= start) / measured if measured else 1,
-    }
+    measured, scaled = (sum(n for day, n in sizes if day >= first) for first in (since, start))
+    if days and scaled and not measured:
+        sys.exit(
+            f"No commits since {since}, the first day with complete AI logs, so the time before cannot be estimated: set an earlier `usage_since` in {CONFIG}"
+        )
+    return {"since": since, "factor": scaled / measured if measured else 1, "models": [m for m in models.values() if m["tokens"]]}
 
 
-def collect(config, year):
-    print(f"Reading {', '.join([*config['hosts'], *config.get('github', {})])}; this can take a few minutes.", flush=True)
-    with ThreadPoolExecutor() as pool:
-        hosts = [pool.submit(scan, name, host, year, config["emails"]) for name, host in config["hosts"].items()]
-        hubs = [pool.submit(github, host, login, year) for host, login in config.get("github", {}).items()]
-        hosts, hubs = [f.result() for f in hosts], [f.result() for f in hubs]
-    commits = unique_commits([row for source in hosts + hubs for row in source["commits"]], year)
+def forge_stats(forges):
+    """Every commit once, however many accounts and forges list it."""
+    counts = {key: sum(f["counts"][key] for f in forges) for key in ("prs", "merged", "issues", "reviews")}
+    return {"names": sorted({f["name"] for f in forges}), "commits": len(set().union(*(f["shas"] for f in forges)))} | counts
+
+
+def summarize(config, hosts, forges, start, end, today):
+    # Hosts first: the subject git knows is the right one.
+    commits = unique_commits([row for source in [*hosts, *forges] for row in source["commits"]], start, end)
     if not commits:
-        sys.exit(f"No commits by {', '.join(config['emails'])} in {year}: check {CONFIG}")
+        sys.exit(f"No commits by {', '.join(config['emails'])} from {start} to {end}: check {CONFIG}")
     days = [day for h in hosts for day in h["usage"]]
     first = min((c for h in hosts for c in h["agent_commits"]), default=None)
     # Nobody used an agent before the first trace of one, so nothing is estimated for that time.
     traces = [*(c[0] for h in hosts for c in h["agent_commits"]), *(stamp for h in hosts for stamp in h["first_prompts"])]
-    start = max(f"{year}-01-01", min([*map(local_day, traces), *(d["period"] for d in days)], default=""))
-    since = str(config.get("usage_since") or max(start, complete_since(days, year)))
+    ai_start = max(str(start), min([*map(local_day, traces), *(d["period"] for d in days)], default=""))
+    since = max([ai_start, *(complete_since(h["usage"], start, today) for h in hosts)])
+    if start <= config.get("usage_since", date.min) <= end:
+        since = str(config["usage_since"])
     return {
-        "year": year,
-        "git": git_stats(commits, year),
-        "github": sum((Counter(h["counts"]) for h in hubs), Counter()),
-        "ai": ai_stats(days, commits, min(start, since), since),
-        "first": {"day": local_day(first[0]), "agent": first[1]} if first and local_day(first[0]) <= f"{year}-12-31" else None,
+        "start": str(start),
+        "end": str(end),
+        "git": git_stats(commits, start, end),
+        "forges": forge_stats(forges),
+        "ai": ai_stats(days, commits, min(ai_start, since), since),
+        "first": {"day": local_day(first[0]), "agent": first[1]} if first and local_day(first[0]) <= str(end) else None,
     }
+
+
+def collect(config, start, end, today):
+    print(f"Reading {', '.join([*config['hosts'], *config.get('github', {})])}; this can take a few minutes.", flush=True)
+    with ThreadPoolExecutor() as pool:
+        hosts = [pool.submit(scan, name, host, start, end, config["emails"]) for name, host in config["hosts"].items()]
+        forges = [pool.submit(github, host, login, start, end) for host, login in config.get("github", {}).items()]
+        return summarize(config, [f.result() for f in hosts], [f.result() for f in forges], start, end, today)
 
 
 def draw(data, language):
@@ -224,11 +255,13 @@ def draw(data, language):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, epilog=f"config: {CONFIG}")
-    parser.add_argument("year", nargs="?", type=int, default=date.today().year)
+    parser.add_argument("year", nargs="?", type=int, help="January to December of that year instead of the last 365 days")
     parser.add_argument("--redraw", action="store_true", help=f"reuse {DATA}, for trying out colors and card.html")
     args, config = parser.parse_args(), load_config()
     if not args.redraw:
-        DATA.write_text(json.dumps(collect(config, args.year), indent=1))
+        today = date.today()
+        start, end = period(args.year, today)
+        DATA.write_text(json.dumps(collect(config, start, end, today), indent=1))
     data = json.loads(DATA.read_text()) | {"color": config.get("color", "#e76624")}
     if not config.get("first_agent_commit", True):
         data["first"] = None

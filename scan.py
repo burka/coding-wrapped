@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 
 SKIP = {"node_modules", "target", "snap", ".cache", ".cargo", ".rustup", ".npm", ".bun", ".local", ".git"}
 MAX_DEPTH = 8
@@ -47,7 +48,7 @@ def changed_lines(numstat):
 
 
 def own_commits(git_dir, emails, *options):
-    """(author time, subject, rest of the output) from all branches, whether or not the repository has a remote."""
+    """(hash, author time, subject, rest of the output) from all branches, whether or not the repository has a remote."""
     log = subprocess.run(
         ["git", "--git-dir", git_dir, "log", "--branches", "--remotes", "--no-merges", "--fixed-strings", *(f"--author=<{e}>" for e in emails), *options],
         check=False,
@@ -60,21 +61,23 @@ def own_commits(git_dir, emails, *options):
         print(f"skipped {git_dir}: {log.stderr.strip()}", file=sys.stderr)
     for record in log.stdout.split("\0")[1:]:
         head, _, rest = record.partition("\n")
-        stamp, email, subject = head.split("\t", 2)
+        sha, stamp, email, subject = head.split("\t", 3)
         if email in emails:
-            yield int(stamp), subject, rest
+            yield sha, int(stamp), subject, rest
 
 
-def commits(git_dir, year, emails):
-    """[author time, subject, changed lines]"""
-    found = own_commits(git_dir, emails, f"--since={year - 1}-12-30", "--numstat", "--no-renames", "--format=%x00%at%x09%ae%x09%s")
-    return [(stamp, subject, changed_lines(numstat)) for stamp, subject, numstat in found]
+def commits(git_dir, start, emails):
+    """[hash, author time, subject, changed lines]"""
+    # Two days earlier because of time zones; wrapped.py knows the exact period.
+    since = f"--since={date.fromisoformat(start) - timedelta(2)}T00:00:00"
+    found = own_commits(git_dir, emails, since, "--numstat", "--no-renames", "--format=%x00%H%x09%at%x09%ae%x09%s")
+    return [(sha, stamp, subject, changed_lines(numstat)) for sha, stamp, subject, numstat in found]
 
 
 def agent_commits(git_dir, emails):
     """[author time, agent] of the first commit marked by a coding agent, in any year; empty if there is none."""
-    found = own_commits(git_dir, emails, "--regexp-ignore-case", *(f"--grep={mark}" for mark in MARKS), "--format=%x00%at%x09%ae%x09%s%n%b")
-    return sorted((stamp, next(agent for mark, agent in MARKS.items() if mark in f"{subject}\n{body}".lower())) for stamp, subject, body in found)[:1]
+    found = own_commits(git_dir, emails, "--regexp-ignore-case", *(f"--grep={mark}" for mark in MARKS), "--format=%x00%H%x09%at%x09%ae%x09%s%n%b")
+    return sorted((stamp, next(agent for mark, agent in MARKS.items() if mark in f"{subject}\n{body}".lower())) for _, stamp, subject, body in found)[:1]
 
 
 def first_prompts(agents):
@@ -86,10 +89,10 @@ def first_prompts(agents):
                 yield from (json.loads(line)["timestamp"] // 1000 for line in [lines.readline()] if line.strip())
 
 
-def usage(year, agents):
+def usage(start, end, agents):
     dirs = {variable: ",".join(expand(patterns)) for variable, patterns in agents.items() if expand(patterns)}
     # A login shell, because node version managers set PATH only there.
-    command = f"npx -y ccusage@latest daily --json --by-agent --since {year}0101 --until {year}1231"
+    command = f"npx -y ccusage@latest daily --json --by-agent --since {start} --until {end}"
     done = subprocess.run(
         [os.environ.get("SHELL", "bash"), "-lic", command],
         check=False,
@@ -103,12 +106,15 @@ def usage(year, agents):
     return json.loads(done.stdout[done.stdout.index("{") :])["daily"]
 
 
-year, emails, repos, agents = json.loads(sys.argv[1])
-with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
-    ai = pool.submit(usage, year, agents)
-    found = sorted({g for root in expand(repos) for g in git_dirs(root)})
-    marked = pool.map(lambda g: agent_commits(g, emails), found)
-    rows = [row for repo in pool.map(lambda g: commits(g, year, emails), found) for row in repo]
-    print(
-        json.dumps({"commits": rows, "usage": ai.result(), "agent_commits": [c for repo in marked for c in repo], "first_prompts": list(first_prompts(agents))})
-    )
+def main(job):
+    with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
+        ai = pool.submit(usage, job["start"], job["end"], job["agents"])
+        found = sorted({g for root in expand(job["repos"]) for g in git_dirs(root)})
+        marked = pool.map(lambda g: agent_commits(g, job["emails"]), found)
+        rows = [row for repo in pool.map(lambda g: commits(g, job["start"], job["emails"]), found) for row in repo]
+        first = [c for repo in marked for c in repo]
+        print(json.dumps({"commits": rows, "usage": ai.result(), "agent_commits": first, "first_prompts": list(first_prompts(job["agents"]))}))
+
+
+if __name__ == "__main__":
+    main(json.loads(sys.argv[1]))

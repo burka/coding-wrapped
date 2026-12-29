@@ -1,0 +1,233 @@
+"""Needs only Python and git: every test brings its own home, repositories and fake `gh`, `glab`, `npx` and Chrome."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+
+import wrapped
+
+HERE = Path(__file__).resolve().parent
+GIT = shutil.which("git") or sys.exit("git is needed to run the tests")
+ZONE = "Europe/Berlin"
+YEAR = date(2025, 1, 1), date(2025, 12, 31)
+
+
+def setUpModule():
+    os.environ["TZ"] = ZONE
+    time.tzset()
+
+
+def stamp(iso):
+    return int(datetime.fromisoformat(iso).timestamp())
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.home, self.repos, self.bin = self.tmp / "home", self.tmp / "repos", self.tmp / "bin"
+        for directory in (self.home, self.repos, self.bin):
+            directory.mkdir()
+        # Nothing but these is on PATH, so the tests behave the same whatever is installed.
+        self.program("git", f'exec "{GIT}" "$@"')
+        self.program("python3", f'exec "{sys.executable}" "$@"')
+        self.program("npx", 'echo "$@" >> "$HOME/npx-args"; echo "$CLAUDE_CONFIG_DIR" >> "$HOME/npx-dirs"; echo noise; echo \'{"daily": []}\'')
+        self.program("shell", 'exec /bin/sh -c "$2"')  # a login shell would read the profile of the machine
+        self.env = {"PATH": str(self.bin), "HOME": str(self.home), "TZ": ZONE, "SHELL": str(self.bin / "shell"), "PYTHONDONTWRITEBYTECODE": "1"}
+        self.env |= {"XDG_CONFIG_HOME": str(self.home / ".config"), "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def program(self, name, script, shebang="#!/bin/sh"):
+        (self.bin / name).write_text(f"{shebang}\n{script}\n")
+        (self.bin / name).chmod(0o755)
+
+    def git(self, repo, *args, when="2025-03-01T10:00:00+01:00", email="me@example.com", stdin=None):
+        who = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER") for key, value in (("NAME", "me"), ("EMAIL", email), ("DATE", when))}
+        cmd = [GIT, "-c", "protocol.file.allow=always", "-C", str(self.repos / repo), *args]
+        return subprocess.run(cmd, env=self.env | who, check=True, capture_output=True, text=True, input=stdin).stdout.strip()
+
+    def commit(self, repo, message, when="2025-03-01T10:00:00+01:00", file="a", text="line\n", **who):
+        if not (self.repos / repo).exists():
+            (self.repos / repo).mkdir(parents=True)
+            self.git(repo, "init", "-qb", "main")
+        with open(self.repos / repo / file, "a") as f:
+            f.write(text)
+        self.git(repo, "add", file)
+        self.git(repo, "commit", "-q", "--cleanup=verbatim", "-m", message, when=when, **who)
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def run_scan(self, **job):
+        job = {"start": "2025-01-01", "end": "2025-12-31", "emails": ["me@example.com"], "repos": [str(self.repos)], "agents": {}, "usage": True} | job
+        script = (HERE / "scan.py").read_text()
+        return subprocess.run([sys.executable, "-", json.dumps(job)], input=script, env=self.env, capture_output=True, text=True, check=False)
+
+    def scan(self, **job):
+        done = self.run_scan(**job)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        return json.loads(done.stdout)
+
+    def subjects(self, **job):
+        return sorted(subject for _, _, subject, _ in self.scan(**job)["commits"])
+
+
+class Period(unittest.TestCase):
+    def test_default_is_the_last_365_days(self):
+        self.assertEqual(wrapped.period(None, date(2026, 6, 15)), (date(2025, 6, 16), date(2026, 6, 15)))
+
+    def test_explicit_year(self):
+        self.assertEqual(wrapped.period(2025, date(2026, 6, 15)), YEAR)
+
+
+class Dedupe(unittest.TestCase):
+    def unique(self, *rows):
+        return wrapped.unique_commits(rows, *YEAR)
+
+    def test_same_sha_with_another_subject(self):
+        found = self.unique(["a", stamp("2025-03-01T10:00"), "local", 5], ["a", stamp("2025-03-01T10:00"), "forge", None])
+        self.assertEqual(found, {(stamp("2025-03-01T10:00"), "local"): 5})
+
+    def test_rebased_copy(self):
+        found = self.unique(["a", stamp("2025-03-01T10:00"), "x", 5], ["b", stamp("2025-03-01T10:00"), "x", 3])
+        self.assertEqual(found, {(stamp("2025-03-01T10:00"), "x"): 3})
+
+    def test_a_late_row_joins_two_known_commits(self):
+        when = stamp("2025-03-01T10:00")
+        self.assertEqual(self.unique(["a", when, "local", 5], ["b", when, "forge", None], ["a", when, "forge", None]), {(when, "local"): 5})
+
+    def test_different_commits_stay(self):
+        one, two = stamp("2025-03-01T10:00"), stamp("2025-03-01T10:01")
+        self.assertEqual(len(self.unique(["a", one, "x", 1], ["b", two, "x", 1], ["c", one, "y", 1])), 3)
+
+    def test_period_is_in_local_time(self):
+        rows = [
+            [iso, stamp(iso), iso, 1] for iso in ("2024-12-31T22:59:00+00:00", "2024-12-31T23:00:00+00:00", "2025-12-31T22:59:00+00:00", "2026-01-01T00:00")
+        ]
+        self.assertEqual([subject for _, subject in self.unique(*rows)], ["2024-12-31T23:00:00+00:00", "2025-12-31T22:59:00+00:00"])
+
+
+class GitStats(unittest.TestCase):
+    def stats(self, *times, period=YEAR):
+        return wrapped.git_stats({(stamp(t), t): 1 for t in times}, *period)
+
+    def test_streak_over_clock_changes_and_month_ends(self):
+        self.assertEqual(self.stats("2025-03-29T23:59", "2025-03-30T03:30", "2025-03-31T00:00", "2025-04-01T12:00")["streak"], 4)
+        self.assertEqual(self.stats("2025-10-25T23:59", "2025-10-26T02:30", "2025-10-27T00:00")["streak"], 3)
+        self.assertEqual(self.stats("2025-02-28T12:00", "2025-03-01T12:00", "2025-03-03T12:00")["streak"], 2)
+
+    def test_streak_over_new_year(self):
+        window = wrapped.period(None, date(2026, 6, 15))
+        self.assertEqual(self.stats("2025-12-31T12:00", "2026-01-01T12:00", period=window)["streak"], 2)
+
+    def test_months_of_a_year_and_of_a_window(self):
+        self.assertEqual(self.stats("2025-02-01T12:00")["months"], {f"2025-{m:02}": int(m == 2) for m in range(1, 13)})
+        months = self.stats("2025-06-16T12:00", "2026-06-15T12:00", "2026-06-15T13:00", period=wrapped.period(None, date(2026, 6, 15)))["months"]
+        self.assertEqual((len(months), list(months)[0], list(months)[-1]), (13, "2025-06", "2026-06"))
+        self.assertEqual((months["2025-06"], months["2025-07"], months["2026-06"]), (1, 0, 2))
+
+    def test_days_and_hours(self):
+        stats = self.stats("2025-02-01T12:00", "2025-02-01T12:30")
+        self.assertEqual((stats["commits"], stats["days"], stats["hours"][12], len(stats["hours"])), (2, {"2025-02-01": 2}, 2, 24))
+
+
+def used(day, tokens=100, agent="claude"):
+    model = {"modelName": "claude-opus-5", "inputTokens": tokens, "outputTokens": 0, "cacheReadTokens": 0, "cacheCreationTokens": 0, "cost": 1.0}
+    return {"period": day, "agents": [{"agent": agent, "totalTokens": tokens, "modelBreakdowns": [model]}]}
+
+
+def host(commits=(), usage=(), prompts=(), agents=()):
+    """What scan.py finds on one machine."""
+    rows = [[time, stamp(time), time, 10] for time in commits]
+    return {"commits": rows, "usage": list(usage), "agent_commits": [[stamp(t), "Codex"] for t in agents], "first_prompts": [stamp(t) for t in prompts]}
+
+
+class Summary(unittest.TestCase):
+    def summary(self, *hosts, period=YEAR, today=date(2026, 6, 15), forges=(), **config):
+        return wrapped.summarize({"emails": ["me@example.com"]} | config, list(hosts), list(forges), *period, today)
+
+    def test_contract(self):
+        data = self.summary(host(["2025-02-01T10:00"]))
+        self.assertEqual(list(data), ["start", "end", "git", "forges", "ai", "first"])
+        self.assertEqual((data["start"], data["end"], data["first"]), ("2025-01-01", "2025-12-31", None))
+        self.assertEqual(list(data["git"]), ["commits", "days", "streak", "hours", "months"])
+        self.assertEqual(data["forges"], {"names": [], "commits": 0, "prs": 0, "merged": 0, "issues": 0, "reviews": 0})
+        self.assertEqual(data["ai"], {"since": "2025-01-01", "factor": 1, "models": []})
+        json.dumps(data)
+
+    def test_nothing_is_estimated_before_the_first_trace(self):
+        ai = self.summary(host(["2025-02-01T10:00", "2025-07-02T10:00"], [used("2025-07-01", 1000)], prompts=["2025-07-01T09:00"]))["ai"]
+        self.assertEqual((ai["since"], ai["factor"]), ("2025-07-01", 1))
+
+    def test_estimate_by_commit_size(self):
+        found = host(["2025-02-01T10:00", "2025-07-02T10:00"], [used("2025-07-01")], agents=["2024-01-01T10:00"])
+        ai = self.summary(found, usage_since=date(2025, 7, 1))["ai"]
+        self.assertEqual((ai["since"], ai["factor"]), ("2025-07-01", 2))
+
+    def test_usage_since_outside_the_period_is_ignored(self):
+        for day in (date(2026, 6, 1), date(2024, 6, 1)):
+            ai = self.summary(host(["2025-07-02T10:00"], [used("2025-07-01")]), usage_since=day)["ai"]
+            self.assertEqual((ai["since"], len(ai["models"])), ("2025-07-01", 1))
+
+    def test_latest_complete_day_of_all_hosts_counts(self):
+        early = host(["2025-02-01T10:00", "2025-08-02T10:00"], [used("2025-02-01")])
+        self.assertEqual(self.summary(early, host([], [used("2025-08-01")]))["ai"]["since"], "2025-08-01")
+
+    def test_no_commits_since_the_measured_day(self):
+        with self.assertRaises(SystemExit) as failed:
+            self.summary(host(["2025-02-01T10:00"], [used("2025-07-01")], agents=["2024-01-01T10:00"]))
+        self.assertIn("2025-07-01", str(failed.exception))
+        self.assertIn("usage_since", str(failed.exception))
+
+    def test_first_agent_commit_after_the_period_is_not_shown(self):
+        self.assertIsNone(self.summary(host(["2025-02-01T10:00"], agents=["2026-01-01T10:00"]))["first"])
+        first = self.summary(host(["2025-02-01T10:00"], agents=["2025-12-31T10:00", "2024-05-01T10:00"]))["first"]
+        self.assertEqual(first, {"day": "2024-05-01", "agent": "Codex"})
+
+    def test_no_commits_at_all(self):
+        with self.assertRaisesRegex(SystemExit, "me@example.com"):
+            self.summary(host())
+
+
+class Scan(Case):
+    def test_rows(self):
+        sha = self.commit("a", "x", text="1\n2\n3\n")
+        self.assertEqual(self.scan(), {"commits": [[sha, stamp("2025-03-01T10:00:00+01:00"), "x", 3]], "usage": [], "agent_commits": [], "first_prompts": []})
+
+    def test_usage_is_asked_for_the_period(self):
+        self.scan(start="2025-06-16", end="2026-06-15")
+        self.assertIn("--since 2025-06-16 --until 2026-06-15", (self.home / "npx-args").read_text())
+
+    def test_clones_count_once(self):
+        self.commit("a", "x")
+        self.git("", "clone", "-q", "a", "b")
+        self.assertEqual(len(wrapped.unique_commits(self.scan()["commits"], *YEAR)), 1)
+
+    def test_first_hours_of_the_period_in_any_zone(self):
+        self.commit("a", "tokyo", "2025-01-01T08:30:00+09:00")
+        self.assertEqual(self.subjects(), ["tokyo"])
+
+    def test_merges_and_strangers_do_not_count(self):
+        self.commit("a", "base")
+        self.git("a", "checkout", "-qb", "feature")
+        self.commit("a", "feature", file="b", email="old@example.com")
+        self.git("a", "checkout", "-q", "main")
+        self.commit("a", "main", file="c")
+        self.git("a", "merge", "-q", "--no-ff", "feature", "-m", "merge")
+        self.commit("a", "stranger", email="you@example.com")
+        self.assertEqual(self.subjects(emails=["me@example.com", "old@example.com"]), ["base", "feature", "main"])
+
+    def test_first_agent_commit_of_any_year(self):
+        self.commit("a", "plain", "2024-01-01T10:00:00+01:00")
+        self.commit("a", "x\n\nCo-Authored-By: Claude <noreply@anthropic.com>", "2024-05-01T10:00:00+02:00")
+        self.commit("a", "y\n\nCo-authored-by: Copilot <1+Copilot@users.noreply.github.com>", "2025-05-01T10:00:00+02:00")
+        self.assertEqual(self.scan()["agent_commits"], [[stamp("2024-05-01T10:00:00+02:00"), "Claude Code"]])
+
+
+if __name__ == "__main__":
+    unittest.main()
