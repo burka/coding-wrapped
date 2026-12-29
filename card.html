@@ -31,7 +31,7 @@ function bars(values,labels,labelled,H){
  labels.forEach((l,i)=>{const h=values[i]/max*(H-17),x=i*w+w/2,y=H-h;
   o+=`<rect x="${i*w+w*.14}" y="${y}" width="${w*.72}" height="${h}" rx="3" fill="var(--accent)"/>`;
   if(l)o+=`<text x="${x}" y="${H+15}" text-anchor="middle">${l}</text>`;
-  if(labelled(i))o+=`<text class="v" x="${Math.min(W-21,x)}" y="${y-4}" text-anchor="middle">${n(values[i])}</text>`});
+  if(labelled(i))o+=`<text class="v" x="${Math.max(21,Math.min(W-21,x))}" y="${y-4}" text-anchor="middle">${n(values[i])}</text>`});
  return `<svg viewBox="0 0 ${W} ${H+19}">${o}</svg>`}
 // Two weeks per column, so the whole year fits a phone in one strip; weekends are labelled in the accent color.
 function heat(){
