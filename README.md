@@ -2,6 +2,8 @@
 
 Your coding year as one phone-sized image: commits from every machine and GitHub (Enterprise) account, plus what your AI agents used.
 
+**State of things:** I had Claude code this to the best of my knowledge and belief, but have not reviewed every line. Use it at your own risk: as it is, or as a template for whatever you like.
+
 ## Use your beloved coding agent
 
 Paste this into Claude Code, Codex, OpenCode or whatever you like, answer its questions, done:
