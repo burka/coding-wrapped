@@ -72,7 +72,7 @@ class Case(unittest.TestCase):
     def run_scan(self, **job):
         job = {"start": "2025-01-01", "end": "2025-12-31", "emails": ["me@example.com"], "repos": [str(self.repos)], "agents": {}, "usage": True} | job
         script = (HERE / "scan.py").read_text()
-        return subprocess.run([sys.executable, "-", json.dumps(job)], input=script, env=self.env, capture_output=True, text=True, check=False)
+        return subprocess.run([sys.executable, "-I", "-", json.dumps(job)], input=script, env=self.env, capture_output=True, text=True, check=False)
 
     def scan(self, **job):
         done = self.run_scan(**job)
@@ -693,6 +693,15 @@ class Program(Forge):
         (self.bin / "gh").unlink()
         self.assertIn("https://cli.github.com", self.wrapped("2025", code=1).stderr)
         self.assertFalse((self.home / "npx-args").exists())
+
+    def test_nothing_in_the_current_directory_is_run(self):
+        self.commit("a", "x")
+        (self.tmp / "json.py").write_text(f"open({str(self.tmp / 'executed')!r}, 'w')\nraise SystemExit('planted')\n")
+        self.program("npx", 'pwd >> "$HOME/npx-cwd"; echo \'{"daily": []}\'')
+        self.configure("[hosts.server]\n")
+        self.wrapped("2025")
+        self.assertFalse((self.tmp / "executed").exists())
+        self.assertEqual((self.home / "npx-cwd").read_text().splitlines(), [str(self.home)] * 2)
 
     def test_a_failing_host_leaves_an_incomplete_image(self):
         self.commit("a", "x")

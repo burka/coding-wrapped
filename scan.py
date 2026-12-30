@@ -124,6 +124,7 @@ def usage(start, end, agent_dirs):
     done = subprocess.run(
         [os.environ.get("SHELL", "bash"), "-lic", f"{CCUSAGE} daily --json --by-agent --since {start} --until {end}"],
         check=False,
+        cwd=os.path.expanduser("~"),  # npx prefers packages and settings of the current directory
         capture_output=True,
         stdin=subprocess.DEVNULL,
         encoding="utf-8",
