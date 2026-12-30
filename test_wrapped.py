@@ -720,6 +720,10 @@ class Program(Forge):
             mail + local + 'usage = "no"\n': "usage",
             mail + local + 'agents = ["~/.codex"]\n': "agents",
             mail + '[hosts.server.example.com]\nrepos = ["~"]\n': "example",
+            mail + 'hosts = "x"\n': "hosts",
+            mail + "[[hosts]]\n": "hosts",
+            mail + local + 'agents = { "A=B" = ["~"] }\n': "agents",
+            'emails = ["me\\u0000@example.com"]\n' + local: "emails",
         }
         for text, key in cases.items():
             with self.subTest(text):
@@ -744,6 +748,15 @@ class Program(Forge):
         for name in ("gh", "glab", "ssh"):
             (self.bin / name).unlink()
         self.assertEqual(wrapped.missing({"github": {}, "hosts": {"local": {}}}, redraw=False), [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root may write everywhere")
+    def test_read_only_directory_stops_before_reading(self):
+        self.commit("a", "x")
+        self.configure()
+        self.tmp.chmod(0o555)
+        self.addCleanup(self.tmp.chmod, 0o755)
+        self.assertIn(f"{self.tmp}", self.wrapped("2025", code=1).stderr)
+        self.assertFalse((self.home / "npx-args").exists())
 
     def test_missing_program_stops_before_reading(self):
         self.configure('[github]\n"github.com" = "me"\n')

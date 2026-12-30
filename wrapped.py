@@ -57,7 +57,7 @@ agents = {{ CLAUDE_CONFIG_DIR = ["~/.claude*/", "~/.config/claude/"] }}
 
 
 def is_text(value):
-    return isinstance(value, str) and bool(value)
+    return isinstance(value, str) and bool(value) and "\0" not in value  # which no program accepts as an argument
 
 
 def is_list(value):
@@ -81,15 +81,16 @@ KEYS = {
 }
 HOST_KEYS = {
     "repos": (is_list, 'repos = ["~"]'),
-    "agents": (lambda v: is_table(v, is_list), 'agents = { CLAUDE_CONFIG_DIR = ["~/.claude"] }'),
+    "agents": (lambda v: is_table(v, is_list) and all(re.fullmatch(r"[A-Za-z_]\w*", name) for name in v), 'agents = { CLAUDE_CONFIG_DIR = ["~/.claude"] }'),
     "usage": (lambda v: isinstance(v, bool), "usage = false"),
 }
 
 
 def checked(config):
     """The config, if every key is known and has the right type."""
+    hosts = config.get("hosts") if isinstance(config.get("hosts"), dict) else {}
     tables = [("", KEYS, {"emails": None, "hosts": None} | config)]
-    tables += [(f" in [hosts.{json.dumps(name)}]", HOST_KEYS, host) for name, host in config.get("hosts", {}).items() if isinstance(host, dict)]
+    tables += [(f" in [hosts.{json.dumps(name)}]", HOST_KEYS, host) for name, host in hosts.items() if isinstance(host, dict)]
     for where, keys, table in tables:
         for key, value in table.items():
             if key not in keys:
@@ -137,9 +138,10 @@ def language_file(config):
 
 
 def missing(config, redraw):
-    """Everything that has to be installed or written first, and how to get it."""
+    """Everything that has to be there first, and how to get it."""
     texts, remote = language_file(config), [name for name in config["hosts"] if name != "local"]
     needs = [
+        (os.access(".", os.W_OK), f"permission to write to {Path.cwd()}, where the image goes: run this in another directory"),
         (chrome(), "Chrome or Chromium, draws the image: https://www.google.com/chrome/"),
         (texts.exists(), f"{texts}: copy i18n/en.json to it and translate it, or change `language` in {CONFIG}"),
     ]
