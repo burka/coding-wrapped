@@ -586,6 +586,20 @@ class GitHub(Forge):
         with self.assertRaisesRegex(SystemExit, "rate limit"):
             self.github()
 
+    def test_busy_server_is_asked_again(self):
+        for status in (429, 502):
+            with self.subTest(status):
+                self.answers(("repos/me/a/", "heavy server load", status))
+                with mock.patch("wrapped.sleep", side_effect=lambda _: self.answers(("commits", [github_commit("1")]))) as waited:
+                    self.assertEqual(self.github()["shas"], {"1"})
+                waited.assert_called_once()
+
+    def test_server_that_stays_busy_fails(self):
+        self.answers(("repos/me/a/", "heavy server load", 429))
+        with mock.patch("wrapped.sleep") as waited, self.assertRaisesRegex(SystemExit, "heavy server load"):
+            self.github()
+        self.assertEqual(waited.call_count, 3)
+
     def test_subject_is_the_one_of_git(self):
         messages = ["x", "x\n\nbody", "one\ntwo\n\nbody", "x  \ny\t\n \nbody", "\n\nx\n", "x\r\n\r\nbody\r\n", "  indented", "caf\u00e9\u00a0\n\nbody"]
         for message in messages:

@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from itertools import count, dropwhile, takewhile
 from pathlib import Path
 from statistics import median
+from time import sleep
 from urllib.parse import quote
 
 if sys.version_info < (3, 11):  # noqa: UP036
@@ -174,7 +175,11 @@ def scan(name, host, start, end, emails):
 
 def api(tool, host, path, env=None):
     """Headers and body of a response from `gh` or `glab`."""
-    done = subprocess.run([tool, "api", "-i", "--hostname", host, path], capture_output=True, encoding="utf-8", check=False, env=env)
+    for wait in (10, 30, 60, None):  # seconds until a busy server is asked again
+        done = subprocess.run([tool, "api", "-i", "--hostname", host, path], capture_output=True, encoding="utf-8", check=False, env=env)
+        if not done.returncode or not wait or not re.search(r"HTTP (429|5\d\d)", done.stderr):
+            break
+        sleep(wait)
     if done.returncode:
         login = f"; run `{tool} auth login --hostname {host}`" if "HTTP 401" in done.stderr else ""
         sys.exit(f"{path.partition('?')[0]}: {' '.join(done.stderr.split())}{login}")
