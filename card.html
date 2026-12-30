@@ -10,12 +10,8 @@ h1{font-size:21px;font-weight:600}h2{font-size:17px;font-weight:600;margin-botto
 .tiles{display:grid;grid-template-columns:repeat(4,auto);justify-content:space-between;margin-bottom:14px}
 .tiles b{display:block;font-size:27px;line-height:1.15;letter-spacing:-.5px}
 .card{background:#191919;border-radius:14px;padding:10px 16px;margin-top:8px}
-svg{display:block;width:100%}svg text{fill:#a8a8a8;font-size:14px}svg text.v{fill:#efefef;font-size:13px}svg text.d{font-size:9px}
+svg{display:block;width:100%}svg text{fill:#a8a8a8;font-size:14px}svg text.v{fill:#efefef;font-size:13px}svg text.d{font-size:9px}svg text.in{fill:#191919;font-size:13px}
 .head{display:flex;justify-content:space-between;align-items:baseline}
-.legend{display:flex;flex-wrap:wrap;gap:0 14px;margin-bottom:3px}.legend span{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.key{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:6px}
-.row{display:grid;grid-template-columns:112px 1fr 66px 72px;gap:8px;align-items:center;height:18.5px;white-space:nowrap}
-.row span:first-child{overflow:hidden;text-overflow:ellipsis}.row i{display:block;height:12px;border-radius:0 4px 4px 0}.row span:nth-child(n+3){text-align:right}
 .note{color:#a8a8a8;font-size:14px;margin-top:8px}.first{text-align:center;margin-top:12px}
 </style><body><script>
 const {start,end,git:g,forges:h,ai,first,color,language,texts}=/*DATA*/;
@@ -55,14 +51,44 @@ function heat(){
 // Provider prefixes such as "openrouter/anthropic/" or "us.anthropic." say where a model ran, not which one it was.
 const bare=m=>m.slice(m.lastIndexOf("/")+1).replace(/^([\w-]+\.)?anthropic\./,"");
 const family=m=>bare(m).split(/[-:]/).filter(w=>w&&!/\d/.test(w)).slice(0,2).map(w=>w==="gpt"?"GPT":w[0].toUpperCase()+w.slice(1)).join(" ")||bare(m);
-const total=k=>sum(ai.models.map(m=>m[k])),used=a=>sum(ai.models.filter(m=>m.agent===a).map(m=>m.tokens)),agents=[...new Set(ai.models.map(m=>m.agent))].sort((a,b)=>used(b)-used(a));
-const agentColor=a=>["var(--accent)","#b4b4b4","#6e6e6e"][Math.min(2,agents.indexOf(a))],agentName=a=>a==="claude"?"Claude Code":a.slice(0,1).toUpperCase()+a.slice(1);
-function models(){
- const by={};
- for(const m of ai.models){const f=by[m.agent+family(m.model)]??={name:family(m.model),agent:m.agent,tokens:0,cost:0};f.tokens+=m.tokens;f.cost+=m.cost}
- const all=Object.values(by).filter(f=>f.tokens>=total("tokens")/1000).sort((a,b)=>b.tokens-a.tokens);
- return all.map(f=>`<div class="row"><span>${esc(f.name)}</span><i style="width:${f.tokens/all[0].tokens*100}%;background:${agentColor(f.agent)}"></i><span>${compact(f.tokens)}</span><span class="sub">$${tight(f.cost)}</span></div>`).join("")}
-const legend=()=>agents.filter(a=>used(a)>=total("tokens")/200).map(a=>`<span><i class="key" style="background:${agentColor(a)}"></i>${esc(agentName(a))} ${n(used(a)/total("tokens")*100)} %</span>`).join("");
+const total=k=>sum(ai.models.map(m=>m[k]));
+// Tokens per day as stacked areas, one per model version. The name tells the vendor, which is the color. Within a vendor the
+// family that costs more per token is the stronger shade and older versions are paler; nothing here knows a model by name.
+// Each day is spread over its neighbours inside the period, which keeps every model's total: the areas are exact, the peaks are not.
+function flow(){
+ const from=Date.parse(ai.since),D=Math.round((Date.parse(end)-from)/DAY)+1,H=180,P=W-122,K=Math.round(P/3),spread=Math.max(.6,D/36),by={},fam={};
+ for(const m of ai.models){
+  const k=bare(m.model),v=/^claude/.test(k)?0:/^(gpt|codex|o\d)/.test(k)?1:2,f=fam[v+family(k)]??={name:family(k),v,tokens:0,cost:0,all:[]};
+  if(!by[k])f.all.push(by[k]={f,version:(k.match(/(?<!\d)\d{1,2}(?!\d)/g)||[]).slice(0,2).map(Number),y:Array(K+1).fill(0)});
+  f.tokens+=m.tokens;f.cost+=m.cost;
+  for(const[day,used]of Object.entries(m.days)){
+   const at=(Date.parse(day)-from)/DAY+.5,w=by[k].y.map((_,j)=>Math.exp(-(((j*D/K-at)/spread)**2)/2)),all=sum(w);
+   if(at>0&&at<D)w.forEach((x,j)=>by[k].y[j]+=used*x/all)}}
+ const fams=Object.values(fam).sort((a,b)=>a.v-b.v||b.cost/(b.tokens||1)-a.cost/(a.tokens||1)),layers=[];
+ const hue=["var(--accent)","oklch(from var(--accent) .68 .12 calc(h + 180))","#b4b4b4"]; // the opposite of the accent, whatever that is
+ let o="",top=Array(K+1).fill(0);
+ for(const f of fams){
+  const peers=fams.filter(x=>x.v===f.v),strength=100-50*peers.indexOf(f)/peers.length;
+  f.all.sort((a,b)=>(a.version[0]||0)-(b.version[0]||0)||(a.version[1]||0)-(b.version[1]||0)).forEach((l,i)=>{
+   l.fill=`color-mix(in oklab,${hue[f.v]} ${strength*.55**(f.all.length-1-i)}%,#fff)`;l.low=top;l.high=top=top.map((t,j)=>t+l.y[j]);layers.push(l)})}
+ const max=Math.max(...top)||1,X=j=>(j/K*P).toFixed(1),Y=v=>+(H-v/max*(H-3)).toFixed(1);
+ for(const l of layers){
+  o+=`<path d="M${l.high.map((v,j)=>X(j)+" "+Y(v)).join("L")}L${l.low.map((v,j)=>X(j)+" "+Y(v)).reverse().join("L")}Z" style="fill:${l.fill}" stroke="#191919"/>`;
+  // A layer is named inside where a line of text fits: family and version, else the version alone.
+  const version=l.version.join("."),room=text=>{
+   const n=Math.ceil(text.length*1.15);let best=[13];
+   for(let j=n;j<=K-n;j++){const a=Y(Math.min(...l.high.slice(j-n,j+n+1))),b=Y(Math.max(...l.low.slice(j-n,j+n+1)));if(b-a>best[0])best=[b-a,X(j),(a+b)/2+4.5,text]}
+   return best[3]&&best};
+  const [,x,y,text]=room(`${l.f.name.split(" ").pop()} ${version}`.trim())||version&&room(version)||[];
+  if(text)o+=`<text class="in" x="${x}" y="${y}" text-anchor="middle">${esc(text)}</text>`}
+ // The families stand at the right where they end, a line apart; if there are more than fit, the smallest go without.
+ const named=fams.filter(f=>f.tokens>=fams.map(f=>f.tokens).sort((a,b)=>b-a)[Math.min(fams.length,Math.floor(H/16))-1]).reverse();
+ named.forEach((f,i)=>f.at=Math.max(Y((f.all[0].low[K]+f.all.at(-1).high[K])/2),i?named[i-1].at+16:8));
+ named.reduceRight((below,f)=>f.at=Math.min(f.at,below-16),H+8);
+ for(const f of named)o+=`<rect x="${P+8}" y="${f.at-6}" width="11" height="11" rx="3" style="fill:${f.all.at(-1).fill}"/><text x="${P+25}" y="${f.at+4.5}">${esc(f.name.length>13?f.name.slice(0,12)+"…":f.name)}</text>`;
+ o+=`<line x1="0" x2="${P}" y1="${H+.5}" y2="${H+.5}" stroke="#474747"/>`;
+ for(let i=0,last=-99;i<D;i++){const d=new Date(from+i*DAY),x=i/D*P;if((!i||d.getUTCDate()===1)&&x>=last+40&&x<P-26)o+=`<text x="${last=x}" y="${H+16}">${date(d,{month:"short"})}</text>`}
+ return `<svg viewBox="0 0 ${W} ${H+20}">${o}</svg>`}
 const estimated=ai.factor>1.005,about=estimated?"≈ ":"";
 const [bd,bc]=Object.entries(g.days).sort((a,b)=>b[1]-a[1])[0];
 const [from,to]=[start,end].map(d=>new Date(d)),year=start.slice(0,4);
@@ -78,8 +104,7 @@ document.body.innerHTML=`<div class="head"><h1>${t("title")}</h1><span class="su
 ${ai.models.length?`<div class="card"><h2>${t(estimated?"aiEstimated":"ai")}</h2>
 <div class="tiles" style="margin-bottom:6px;grid-template-columns:repeat(3,auto)">${tile(about+compact(tokens),counted(tokens,"token","tokens"))+tile(about+"$"+big(rough(total("cost")*ai.factor)),t("cost"))+tile(n(total("cached")/total("tokens")*100)+" %",t("cached"))}</div>
 <div class="sub">${t("measured",{date:date(ai.since)})}</div>
-<div class="legend sub">${legend()}</div>
-${models()}
+${flow()}
 ${estimated?`<div class="note">${t("note",{date:date(ai.since)})}</div>`:""}</div>`:""}
 ${first?`<div class="note first">${t("first",{agent:esc(first.agent),date:date(first.day,{day:"numeric",month:"long",year:"numeric"})})}</div>`:""}
 <div class="note first">github.com/burka/coding-wrapped</div>`;

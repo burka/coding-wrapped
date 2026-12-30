@@ -18,7 +18,7 @@
   "tokens": "tokens",
   "cost": "at API prices",
   "cached": "from cache",
-  "measured": "Measured since {date}",
+  "measured": "Tokens per day since {date}",
   "note": "Estimated from usage and commit sizes since {date}.",
   "first": "First commit with {agent}: {date}"
 }

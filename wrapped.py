@@ -320,13 +320,15 @@ def complete_since(claude, all_tokens, start, today):
 
 
 def ai_stats(days, commits, start, since):
-    """Measured usage per agent and model from `since` on, and the factor that scales it to all commits from `start` on by size."""
+    """Measured usage per agent and model from `since` on, in total and per day, and the factor that scales it to all commits from `start` on by size."""
     models = {}
-    for agent in (a for d in days if d["period"] >= since for a in d["agents"]):
+    for day, agent in ((d["period"], a) for d in days if d["period"] >= since for a in d["agents"]):
         for m in agent["modelBreakdowns"]:
-            total = models.setdefault(f"{agent['agent']} {m['modelName']}", Counter(agent=agent["agent"], model=m["modelName"]))
+            total = models.setdefault(f"{agent['agent']} {m['modelName']}", Counter(agent=agent["agent"], model=m["modelName"], days=Counter()))
+            tokens = m["inputTokens"] + m["outputTokens"] + m["cacheReadTokens"] + m["cacheCreationTokens"]
             total["cached"] += m["cacheReadTokens"]
-            total["tokens"] += m["inputTokens"] + m["outputTokens"] + m["cacheReadTokens"] + m["cacheCreationTokens"]
+            total["tokens"] += tokens
+            total["days"][day] += tokens
             total["cost"] += m["cost"]
     typical = median([n for n in commits.values() if n is not None] or [1])
     sizes = [(local_day(stamp), min(typical if n is None else n, MAX_LINES)) for (stamp, _), n in commits.items()]
@@ -422,7 +424,8 @@ def saved():
     """The data of the last run."""
     try:
         data = json.loads(DATA.read_text(encoding="utf-8"))
-        if {"start", "end", "git", "forges", "ai", "first"} <= data.keys():
+        complete = {"start", "end", "git", "forges", "ai", "first"} <= data.keys()
+        if complete and all("days" in model for model in (data["ai"] or {"models": []})["models"]):
             return data
         problem = "is from an older version"
     except FileNotFoundError:

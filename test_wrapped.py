@@ -175,6 +175,12 @@ class Summary(unittest.TestCase):
         ai = self.summary(found, usage_since=date(2025, 7, 1))["ai"]
         self.assertEqual((ai["since"], ai["factor"]), ("2025-07-01", 2))
 
+    def test_tokens_per_model_and_day(self):
+        found = host(["2025-07-02T10:00"], [used("2025-07-01", 100), used("2025-07-03", 50)])
+        other = host([], [used("2025-07-03", 7)])
+        (model,) = self.summary(found, other)["ai"]["models"]
+        self.assertEqual((model["tokens"], model["days"]), (157, {"2025-07-01": 100, "2025-07-03": 57}))
+
     def test_usage_since_outside_the_period_is_ignored(self):
         for day in (date(2026, 6, 1), date(2024, 6, 1)):
             ai = self.summary(host(["2025-07-02T10:00"], [used("2025-07-01")]), usage_since=day)["ai"]
@@ -869,7 +875,8 @@ class Program(Forge):
         self.wrapped("--redraw")
         self.assertTrue(self.image.exists())
         self.assertIn("--redraw", self.wrapped("--redraw", "2025", code=2).stderr)
-        for old in ('{"year": 2025, "git": {}}', "{"):
+        without_days = {**json.loads(self.data.read_text()), "ai": {"models": [{"model": "claude-opus-5"}]}}
+        for old in ('{"year": 2025, "git": {}}', "{", json.dumps(without_days)):
             self.data.write_text(old)
             self.assertIn("without --redraw", self.wrapped("--redraw", code=1).stderr)
 
