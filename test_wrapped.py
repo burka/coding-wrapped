@@ -412,6 +412,23 @@ class HostileRepository(Case):
         self.configure("core.fsmonitor", "core.pager", "pager.log", "core.askPass", "core.editor", "core.alternateRefsCommand", "credential.helper")
         self.assert_nothing_ran()
 
+    def test_files_named_in_the_config_are_not_read(self):
+        """An endless one would fill the memory. Here a small one, whose effect would be a commit without a size."""
+        (self.tmp / "attributes").write_text("* -diff\n")
+        self.git(self.evil, "config", "core.attributesFile", str(self.tmp / "attributes"))
+        self.assertEqual([size for *_, size in self.scan(repos=[str(self.repos / self.evil)])["commits"]], [1])
+        self.program("git", f'echo "$@" >> "{self.tmp}/git-args"; exec "{GIT}" "$@"')
+        self.assert_nothing_ran()
+        for line in (self.tmp / "git-args").read_text().splitlines():
+            self.assertIn("-c core.attributesFile=/dev/null -c diff.orderFile=/dev/null", line)
+
+    @unittest.skipUnless(sys.platform == "linux", "other systems may not enforce it")
+    def test_memory_of_git_is_limited(self):
+        """A repository can also bring such a file itself, as a link in place of info/attributes."""
+        self.program("git", f'ulimit -d >> "{self.tmp}/limits"; exec "{GIT}" "$@"')
+        self.assert_nothing_ran()
+        self.assertEqual(set((self.tmp / "limits").read_text().split()), {"4000000"})
+
     def test_missing_objects_are_not_fetched(self):
         shutil.rmtree(self.repos / self.evil / "objects")
         shutil.copytree(self.repos / "app/.git/objects", self.repos / self.evil / "objects")
