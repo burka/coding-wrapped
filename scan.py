@@ -19,6 +19,8 @@ GENERATED = re.compile(r"(^|/)(node_modules|vendor|dist|build|target)/|[._-]lock
 
 GIT_CONFIG = ["core.fsmonitor=false", "core.attributesFile=/dev/null", "diff.orderFile=/dev/null", "core.quotePath=false"]
 
+GIT_MINUTES = 10
+
 CCUSAGE = "npx -y ccusage@20.1.7"
 AGENT_LOGS = ["~/.claude*/projects", "~/.config/claude/projects", "~/.codex", "~/.local/share/opencode"]
 
@@ -35,7 +37,7 @@ MARKS = {
 
 
 def expand(patterns):
-    return sorted({path for p in patterns for path in glob.glob(os.path.expanduser(p))})
+    return sorted({os.path.abspath(path) for p in patterns for path in glob.glob(os.path.expanduser(p))})
 
 
 def skipped(what, why):
@@ -43,10 +45,34 @@ def skipped(what, why):
     print("".join(c if c.isprintable() else ascii(c)[1:-1] for c in line), file=sys.stderr)  # names can contain terminal commands
 
 
+def git(git_dir, *args, errors="surrogateescape"):
+    """Runs git on a repository that can come from a stranger, so nothing in it may start a program, fill the memory or stop the scan."""
+    # The config can name programs to run: for signatures, for diffs and for fetching what is missing.
+    # Config and links can lead to endless files, so git gets a limit of 4 GB, set by a shell because threads rule out preexec_fn.
+    limited = ["/bin/sh", "-c", 'ulimit -d 4000000 2>/dev/null; exec "$@"', "sh"]
+    config = [arg for value in GIT_CONFIG for arg in ("-c", value)]
+    try:
+        done = subprocess.run(
+            [*limited, "git", *config, "--git-dir", git_dir, *args],
+            check=False,
+            cwd="/",  # git reads .gitattributes of the current directory
+            capture_output=True,
+            encoding="utf-8",
+            errors=errors,
+            # GIT_ALLOW_PROTOCOL is for git before 2.45, LANGUAGE for messages in English.
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "LANGUAGE": "en"},
+            timeout=GIT_MINUTES * 60,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(git_dir, 1, "", f"git did not finish within {GIT_MINUTES} minutes")
+    done.stderr = done.stderr.strip() or f"git ended with {done.returncode}"
+    return done
+
+
 def shared_git_dir(file):
     """Where the `.git` file of a submodule or worktree leads; all worktrees share one repository, which needs reading only once."""
-    done = subprocess.run(["git", "--git-dir", file, "rev-parse", "--git-common-dir"], check=False, capture_output=True)
-    return os.path.realpath(os.fsdecode(done.stdout).rstrip("\n")) if done.returncode == 0 else file
+    done = git(file, "rev-parse", "--git-common-dir")
+    return os.path.realpath(os.path.join("/", done.stdout.rstrip("\n"))) if done.returncode == 0 else file
 
 
 def git_dirs(root):
@@ -68,20 +94,9 @@ def changed_lines(numstat):
 
 def git_log(git_dir, emails, *options):
     """Own commits from all branches, whether or not the repository has a remote."""
-    # The config of a repository can come from strangers and name programs to run: for signatures, for diffs and for fetching what is missing.
-    # It can also name or bring endless files, so git gets a limit of 4 GB, set by a shell because threads rule out preexec_fn.
-    limited = ["/bin/sh", "-c", 'ulimit -d 4000000 2>/dev/null; exec "$@"', "sh"]
-    config = [arg for value in GIT_CONFIG for arg in ("-c", value)]
     safe = ["--no-show-signature", "--no-ext-diff", "--no-textconv", "--no-mailmap"]
     authors = ["--fixed-strings", "--regexp-ignore-case", *(f"--author=<{e}>" for e in emails)]
-    return subprocess.run(
-        [*limited, "git", *config, "--git-dir", git_dir, "log", *safe, "--branches", "--remotes", "--no-merges", *authors, *options],
-        check=False,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},  # the second is for git before 2.45
-    )
+    return git(git_dir, "log", *safe, "--branches", "--remotes", "--no-merges", *authors, *options, errors="replace")
 
 
 def own_commits(log, emails):
@@ -100,7 +115,10 @@ def commits(git_dir, start, emails):
     log = git_log(git_dir, emails, *options, "--numstat")
     sized = log.returncode == 0
     if not sized:
+        why = log.stderr
         log = git_log(git_dir, emails, *options)
+        if log.returncode == 0 and "fetch" not in why:  # a clone without files is fine
+            skipped(f"sizes in {git_dir}", why)
     if log.returncode:
         skipped(git_dir, log.stderr)
     return [(sha, stamp, subject, changed_lines(numstat) if sized else None) for sha, stamp, subject, numstat in own_commits(log, emails)]

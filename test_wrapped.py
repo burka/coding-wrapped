@@ -69,10 +69,10 @@ class Case(unittest.TestCase):
         self.git(repo, "commit", "-q", "--cleanup=verbatim", "-m", message, when=when, **who)
         return self.git(repo, "rev-parse", "HEAD")
 
-    def run_scan(self, **job):
+    def run_scan(self, cwd=None, **job):
         job = {"start": "2025-01-01", "end": "2025-12-31", "emails": ["me@example.com"], "repos": [str(self.repos)], "agents": {}, "usage": True} | job
         script = (HERE / "scan.py").read_text()
-        return subprocess.run([sys.executable, "-I", "-", json.dumps(job)], input=script, env=self.env, capture_output=True, text=True, check=False)
+        return subprocess.run([sys.executable, "-I", "-", json.dumps(job)], input=script, cwd=cwd, env=self.env, capture_output=True, text=True, check=False)
 
     def scan(self, **job):
         done = self.run_scan(**job)
@@ -290,6 +290,24 @@ class Scan(Case):
         self.assertEqual({subject: size for _, _, subject, size in self.scan()["commits"]}, {"attributes": 1, "x": 3})
         self.assertFalse((self.tmp / "executed").exists())
 
+    def test_unreadable_sizes_are_reported(self):
+        self.commit("a", "x")
+        blob = self.git("a", "rev-parse", "HEAD:a")
+        (self.repos / "a/.git/objects" / blob[:2] / blob[2:]).unlink()
+        done = self.run_scan()
+        self.assertEqual([size for *_, size in json.loads(done.stdout)["commits"]], [None])
+        self.assertRegex(done.stderr, r"^skipped sizes in .*a/\.git: .+")
+
+    def test_a_git_that_dies_silently_is_reported_with_a_reason(self):
+        self.commit("a", "x")
+        self.program("git", "exit 3")
+        self.assertRegex(self.run_scan().stderr, r"(?m)^skipped .*a/\.git: git ended with 3$")
+
+    def test_attributes_of_the_current_directory_do_not_count(self):
+        self.commit("a", "x")
+        (self.tmp / ".gitattributes").write_text("* -diff\n")
+        self.assertEqual([size for *_, size in self.scan(cwd=self.tmp)["commits"]], [1])
+
     def test_generated_files_have_no_size(self):
         names = ["package-lock.json", "yarn.lock", "Cargo.lock", "pnpm-lock.yaml", "bun.lockb", "flake.lock", "go.sum", "dist/a.js", "a.min.js"]
         self.assertEqual([name for name in names if not scan.GENERATED.search(name)], [])
@@ -466,8 +484,17 @@ class HostileRepository(Case):
     def test_memory_of_git_is_limited(self):
         """A repository can also bring such a file itself, as a link in place of info/attributes."""
         self.program("git", f'ulimit -d >> "{self.tmp}/limits"; exec "{GIT}" "$@"')
-        self.assert_nothing_ran()
+        (self.repos / "worktree").mkdir()
+        (self.repos / "worktree/.git").write_text(f"gitdir: {self.repos / self.evil}\n")
+        self.assertEqual(self.subjects(repos=[str(self.repos / "worktree")]), ["x"])
         self.assertEqual(set((self.tmp / "limits").read_text().split()), {"4000000"})
+
+    def test_git_that_never_ends_is_stopped(self):
+        """A link to a pipe would stop everything."""
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 600)) as run:
+            done = scan.git("/a/.git", "log")
+        self.assertGreater(run.call_args.kwargs["timeout"], 0)
+        self.assertEqual((done.returncode, done.stderr), (1, "git did not finish within 10 minutes"))
 
     def test_missing_objects_are_not_fetched(self):
         shutil.rmtree(self.repos / self.evil / "objects")
