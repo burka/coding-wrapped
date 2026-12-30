@@ -41,7 +41,7 @@ The first run only creates the config. Check it, then run again. The result is `
 
 If a machine or server fails, the rest is still finished and drawn. The failed sources are listed at the end and the exit code is 1: the image is incomplete then.
 
-**Needs** Linux or macOS (Windows is untested), Python 3.11+, git, Node.js (for [ccusage](https://github.com/ccusage/ccusage)) and Chrome or Chromium. Optional, logged in: [`gh`](https://cli.github.com) for GitHub, [`glab`](https://gitlab.com/gitlab-org/cli) for GitLab. Other machines need Python, git and Node.js, and SSH access with a key.
+**Needs** Linux or macOS (on Windows use WSL; untested), Python 3.11+, git, Node.js (for [ccusage](https://github.com/ccusage/ccusage)) and Chrome or Chromium. Optional, logged in: [`gh`](https://cli.github.com) for GitHub, [`glab`](https://gitlab.com/gitlab-org/cli) for GitLab. Other machines need Python, git and Node.js, and SSH access with a key.
 
 ## Configure
 
