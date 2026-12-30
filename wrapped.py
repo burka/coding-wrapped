@@ -161,7 +161,7 @@ def scan(name, host, start, end, emails):
     job = {"start": str(start), "end": str(end), "emails": emails, "repos": host.get("repos", []), "agents": host.get("agents", {})}
     job["usage"] = host.get("usage", True)
     python = ["-I", "-", json.dumps(job)]  # -I: import nothing from the current directory
-    cmd = [sys.executable, *python] if name == "local" else ["ssh", "-C", "-o", "BatchMode=yes", name, shlex.join(["python3", *python])]
+    cmd = [sys.executable, *python] if name == "local" else ["ssh", "-C", "-o", "BatchMode=yes", "--", name, shlex.join(["python3", *python])]
     done = subprocess.run(cmd, input=(HERE / "scan.py").read_text(encoding="utf-8"), capture_output=True, encoding="utf-8", check=False)
     lines = list(dict.fromkeys(done.stderr.splitlines()))
     if done.returncode:

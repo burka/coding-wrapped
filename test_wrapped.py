@@ -586,7 +586,7 @@ class Program(Forge):
         super().setUp()
         draw = 'case "$a" in --dump-dom) echo "<body data-height=\\"100\\">";; --screenshot=*) echo png > "${a#--screenshot=}";; esac'
         self.program("chromium", f"for a; do {draw}; done")
-        self.program("ssh", 'case "$4" in down) echo "connection refused" >&2; exit 255;; esac; exec /bin/sh -c "$5"')
+        self.program("ssh", '[ "$4" = -- ] || exit 9; case "$5" in down) echo "connection refused" >&2; exit 255;; esac; exec /bin/sh -c "$6"')
         self.config = self.home / ".config/coding-wrapped/config.toml"
         self.image, self.data = self.tmp / "wrapped.png", self.tmp / "wrapped.json"
 
@@ -698,10 +698,10 @@ class Program(Forge):
         self.commit("a", "x")
         (self.tmp / "json.py").write_text(f"open({str(self.tmp / 'executed')!r}, 'w')\nraise SystemExit('planted')\n")
         self.program("npx", 'pwd >> "$HOME/npx-cwd"; echo \'{"daily": []}\'')
-        self.configure("[hosts.server]\n")
+        self.configure("[hosts.server]\n[hosts.-oProxyCommand]\n")
         self.wrapped("2025")
         self.assertFalse((self.tmp / "executed").exists())
-        self.assertEqual((self.home / "npx-cwd").read_text().splitlines(), [str(self.home)] * 2)
+        self.assertEqual((self.home / "npx-cwd").read_text().splitlines(), [str(self.home)] * 3)
 
     def test_a_failing_host_leaves_an_incomplete_image(self):
         self.commit("a", "x")
