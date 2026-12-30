@@ -184,6 +184,12 @@ class Summary(unittest.TestCase):
         early = host(["2025-02-01T10:00", "2025-08-02T10:00"], [used("2025-02-01")])
         self.assertEqual(self.summary(early, host([], [used("2025-08-01")]))["ai"]["since"], "2025-08-01")
 
+    def test_a_host_with_few_tokens_does_not_move_the_measured_day(self):
+        large = host(["2025-02-01T10:00", "2025-12-12T10:00"], [used("2025-02-01", 960)])
+        self.assertEqual(self.summary(large, host([], [used("2025-12-11", 40)]))["ai"]["since"], "2025-02-01")
+        self.assertEqual(self.summary(large, host([], [used("2025-12-11", 60)]))["ai"]["since"], "2025-12-11")
+        self.assertEqual(self.summary(host(["2025-12-12T10:00"], [used("2025-12-11", 40)]))["ai"]["since"], "2025-12-11")
+
     def test_no_commits_since_the_measured_day(self):
         with self.assertRaises(SystemExit) as failed:
             self.summary(host(["2025-02-01T10:00"], [used("2025-07-01")], agents=["2024-01-01T10:00"]))

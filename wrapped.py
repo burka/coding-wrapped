@@ -294,11 +294,17 @@ def git_stats(commits, start, end):
     return {"commits": len(times), "days": days, "streak": longest, "hours": [hours[h] for h in range(24)], "months": by_month}
 
 
-def complete_since(days, start, today):
+def claude_tokens(host):
+    return sorted((d["period"], a["totalTokens"]) for d in host["usage"] for a in d["agents"] if a["agent"] == "claude")
+
+
+def complete_since(claude, all_tokens, start, today):
     """First day with complete AI logs of one host. Only Claude Code deletes old ones (after 30 days by default), leaving a few strays:
-    skip the oldest 1 % of its tokens to get past them, but not the last 30 days."""
-    claude = sorted((d["period"], a["totalTokens"]) for d in days for a in d["agents"] if a["agent"] == "claude")
-    strays = sum(tokens for _, tokens in claude) / 100
+    skip the oldest 1 % of its tokens to get past them, but not the last 30 days. A host with hardly any tokens has no say."""
+    own_tokens = sum(tokens for _, tokens in claude)
+    if own_tokens < all_tokens * 0.05:
+        return str(start)
+    strays = own_tokens / 100
     for day, tokens in claude:
         strays -= tokens
         if strays < 0:
@@ -341,7 +347,9 @@ def summarize(config, hosts, forges, start, end, today):
     # Nobody used an agent before the first trace of one, so nothing is estimated for that time.
     traces = [*(c[0] for h in hosts for c in h["agent_commits"]), *(stamp for h in hosts for stamp in h["first_prompts"])]
     ai_start = max(str(start), min([*map(local_day, traces), *(d["period"] for d in days)], default=""))
-    since = max([ai_start, *(complete_since(h["usage"], start, today) for h in hosts)])
+    claude = [claude_tokens(h) for h in hosts]
+    all_tokens = sum(tokens for rows in claude for _, tokens in rows)
+    since = max([ai_start, *(complete_since(rows, all_tokens, start, today) for rows in claude)])
     if start <= config.get("usage_since", date.min) <= end:
         since = str(config["usage_since"])
     return {
