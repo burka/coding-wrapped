@@ -336,6 +336,14 @@ class Scan(Case):
         self.commit("a", "line separator", file="a\u2028b\u0085c")
         self.assertEqual({subject: size for _, _, subject, size in self.scan()["commits"]}, {"generated": 0, "line separator": 1})
 
+    def test_directory_names_cannot_control_the_terminal(self):
+        name = "caf\u00e9\x1b[2J\nlocal: 5 commits"
+        (self.repos / name).mkdir()
+        (self.repos / name / ".git").write_text("gitdir: /nowhere\n")
+        lines = self.run_scan().stderr.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(r"caf\u00e9\x1b[2J\nlocal: 5 commits/.git: ".replace(r"\u00e9", "\u00e9"), lines[0])
+
     def test_runs_on_python_3_8(self):
         for name in ("scan.py", "wrapped.py"):  # wrapped.py says that it needs a newer one
             ast.parse((HERE / name).read_text(), feature_version=(3, 8))

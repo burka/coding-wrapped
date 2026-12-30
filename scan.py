@@ -39,7 +39,8 @@ def expand(patterns):
 
 
 def skipped(what, why):
-    print(f"skipped {what}: {' '.join(why.split())}", file=sys.stderr)
+    line = f"skipped {what}: {' '.join(why.split())}"
+    print("".join(c if c.isprintable() else ascii(c)[1:-1] for c in line), file=sys.stderr)  # names can contain terminal commands
 
 
 def shared_git_dir(file):
