@@ -44,8 +44,8 @@ def skipped(what, why):
 
 def shared_git_dir(file):
     """Where the `.git` file of a submodule or worktree leads; all worktrees share one repository, which needs reading only once."""
-    done = subprocess.run(["git", "--git-dir", file, "rev-parse", "--git-common-dir"], check=False, capture_output=True, text=True)
-    return os.path.realpath(done.stdout.strip()) if done.returncode == 0 else file
+    done = subprocess.run(["git", "--git-dir", file, "rev-parse", "--git-common-dir"], check=False, capture_output=True)
+    return os.path.realpath(os.fsdecode(done.stdout).rstrip("\n")) if done.returncode == 0 else file
 
 
 def git_dirs(root):
@@ -84,11 +84,11 @@ def git_log(git_dir, emails, *options):
 
 
 def own_commits(log, emails):
-    """(hash, author time, subject, rest of the output)"""
+    """(hash, author time, subject, rest of the output); a commit without a usable time is left out."""
     for record in log.stdout.split("\0")[1:]:
         head, _, rest = record.partition("\n")
         sha, stamp, email, subject = head.split("\t", 3)
-        if email.lower() in emails:
+        if email.lower() in emails and re.fullmatch(r"\d{1,10}", stamp):
             yield sha, int(stamp), subject, rest
 
 
@@ -108,8 +108,9 @@ def commits(git_dir, start, emails):
 def agent_commits(git_dir, emails):
     """[author time, agent] of the first commit marked by a coding agent, in any year; empty if there is none."""
     log = git_log(git_dir, emails, *(f"--grep={mark}" for mark in MARKS), "--format=%x00%H%x09%at%x09%ae%x09%s%n%b")
-    found = own_commits(log, emails)
-    return sorted((stamp, next(agent for mark, agent in MARKS.items() if mark in f"{subject}\n{body}".lower())) for _, stamp, subject, body in found)[:1]
+    texts = ((stamp, f"{subject}\n{body}".lower()) for _, stamp, subject, body in own_commits(log, emails))
+    # git takes some more letters for the same than lower() does, so there may be no mark.
+    return sorted((stamp, agent) for stamp, text in texts for agent in [next((MARKS[mark] for mark in MARKS if mark in text), None)] if agent)[:1]
 
 
 def first_prompts(claude_dirs):

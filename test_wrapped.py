@@ -304,6 +304,33 @@ class Scan(Case):
         self.assertRegex(done.stderr, r"(?m)^skipped .*typo\*: ")
         self.assertRegex(done.stderr, r"(?m)^skipped .*broken/\.git: ")
 
+    def test_odd_author_dates_cost_only_their_commit(self):
+        self.commit("a", "x")
+        self.commit("b", "y")
+        good = self.git("a", "cat-file", "commit", "HEAD")
+        for number, date_ in enumerate(("", " 99999999999999 +0000", " -5 +0000", " abc +0000", " 9999999999 +0000")):
+            odd = re.sub(r"(?m)^(author .*>).*", rf"\1{date_}", good) + "\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n"
+            sha = self.git("a", "hash-object", "--literally", "-t", "commit", "-w", "--stdin", stdin=odd)
+            self.git("a", "update-ref", f"refs/heads/odd{number}", sha)
+        found = self.scan()
+        self.assertEqual({subject for _, subject in wrapped.unique_commits(found["commits"], *YEAR)}, {"x", "y"})
+        self.assertEqual(found["agent_commits"], [[9999999999, "Claude Code"]])
+
+    def test_a_letter_that_only_git_takes_for_an_s(self):
+        self.env["LC_ALL"] = "C.UTF-8"
+        self.commit("a", "x\n\nCo-Authored-By: Cursor <cur\u017foragent@cur\u017for.com>")
+        self.assertEqual((self.subjects(), self.scan()["agent_commits"]), (["x"], []))
+
+    @unittest.skipIf(sys.platform == "darwin", "file names there are always UTF-8")
+    def test_path_that_is_not_utf8(self):
+        parent = os.fsdecode(bytes(self.repos) + b"/caf\xe9")
+        self.commit("main", "x")
+        os.mkdir(parent)
+        (self.repos / "main").rename(f"{parent}/main")
+        self.git(f"{parent}/main", "worktree", "add", "-q", f"{self.repos}/tree")
+        self.commit("z", "y")
+        self.assertEqual(self.subjects(repos=[f"{self.repos}/tree", f"{self.repos}/z"]), ["x", "y"])
+
     def test_runs_on_python_3_8(self):
         for name in ("scan.py", "wrapped.py"):  # wrapped.py says that it needs a newer one
             ast.parse((HERE / name).read_text(), feature_version=(3, 8))
