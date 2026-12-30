@@ -27,7 +27,14 @@ HERE = Path(__file__).parent
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "coding-wrapped/config.toml"
 DATA, IMAGE = Path("wrapped.json"), Path("wrapped.png")
 MAX_LINES = 1000  # per commit, so that single imports do not dominate the estimate
-CHROMES = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+CHROMES = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+)
 TEMPLATE = """\
 emails = [{email}]  # every address you commit with
 color = "#e76624"
