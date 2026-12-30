@@ -111,5 +111,5 @@ ${first?`<div class="note first">${t("first",{agent:esc(first.agent),date:date(f
 <div class="note first">github.com/burka/coding-wrapped</div>`;
 // "1,23 Mio." at headline size is wider than its column in some languages.
 for(const b of document.querySelectorAll(".heroes b"))for(let size=70;b.scrollWidth>b.clientWidth&&size>30;)b.style.fontSize=`${size-=2}px`;
-document.body.dataset.height=document.documentElement.scrollHeight;
+document.body.dataset.height=document.body.offsetHeight; // not scrollHeight, which is never less than the window
 </script></body></html>
