@@ -17,7 +17,7 @@ SKIP = {"node_modules", "target", "snap", ".cache", ".cargo", ".rustup", ".npm",
 MAX_DEPTH = 8
 GENERATED = re.compile(r"(^|/)(node_modules|vendor|dist|build|target)/|[._-]lock(\.json|\.yaml|b)?$|go\.sum$|\.(min\.\w+|map|snap|svg|csv|jsonl?)$")
 
-SAFE_CONFIG = ["core.fsmonitor=false", "core.attributesFile=/dev/null", "diff.orderFile=/dev/null"]
+GIT_CONFIG = ["core.fsmonitor=false", "core.attributesFile=/dev/null", "diff.orderFile=/dev/null", "core.quotePath=false"]
 
 CCUSAGE = "npx -y ccusage@20.1.7"
 AGENT_LOGS = ["~/.claude*/projects", "~/.config/claude/projects", "~/.codex", "~/.local/share/opencode"]
@@ -61,7 +61,7 @@ def git_dirs(root):
 
 
 def changed_lines(numstat):
-    rows = [line.split("\t", 2) for line in numstat.splitlines() if line]
+    rows = [line.split("\t", 2) for line in numstat.split("\n") if line]
     return sum(int(added) + int(deleted) for added, deleted, path in rows if added != "-" and not GENERATED.search(path))
 
 
@@ -70,7 +70,7 @@ def git_log(git_dir, emails, *options):
     # The config of a repository can come from strangers and name programs to run: for signatures, for diffs and for fetching what is missing.
     # It can also name or bring endless files, so git gets a limit of 4 GB, set by a shell because threads rule out preexec_fn.
     limited = ["/bin/sh", "-c", 'ulimit -d 4000000 2>/dev/null; exec "$@"', "sh"]
-    config = [arg for value in SAFE_CONFIG for arg in ("-c", value)]
+    config = [arg for value in GIT_CONFIG for arg in ("-c", value)]
     safe = ["--no-show-signature", "--no-ext-diff", "--no-textconv", "--no-mailmap"]
     authors = ["--fixed-strings", "--regexp-ignore-case", *(f"--author=<{e}>" for e in emails)]
     return subprocess.run(

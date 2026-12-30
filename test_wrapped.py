@@ -331,6 +331,11 @@ class Scan(Case):
         self.commit("z", "y")
         self.assertEqual(self.subjects(repos=[f"{self.repos}/tree", f"{self.repos}/z"]), ["x", "y"])
 
+    def test_sizes_with_any_letter_in_the_path(self):
+        self.commit("a", "generated", file="\u00e4.min.js")
+        self.commit("a", "line separator", file="a\u2028b\u0085c")
+        self.assertEqual({subject: size for _, _, subject, size in self.scan()["commits"]}, {"generated": 0, "line separator": 1})
+
     def test_runs_on_python_3_8(self):
         for name in ("scan.py", "wrapped.py"):  # wrapped.py says that it needs a newer one
             ast.parse((HERE / name).read_text(), feature_version=(3, 8))
