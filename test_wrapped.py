@@ -13,7 +13,6 @@ import time
 import tomllib
 import unittest
 from datetime import date, datetime, timedelta
-from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -165,7 +164,7 @@ class Summary(unittest.TestCase):
         data = self.summary(host(["2025-02-01T10:00"]))
         self.assertEqual(list(data), ["start", "end", "git", "forges", "ai", "first"])
         self.assertEqual((data["start"], data["end"], data["first"]), ("2025-01-01", "2025-12-31", None))
-        self.assertEqual(list(data["git"]), ["commits", "days", "streak", "hours", "months"])
+        self.assertEqual(list(data["git"]), ["commits", "days", "streak", "months", "hours"])
         self.assertEqual(data["forges"], {"names": [], "commits": 0, "prs": 0, "merged": 0, "issues": 0, "reviews": 0})
         self.assertEqual(data["ai"], {"since": "2025-01-01", "factor": 1, "models": []})
         json.dumps(data)
@@ -692,20 +691,19 @@ class GitLab(Forge):
 
 class WebServer(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.server.paths.append(self.path)
-        status, body, headers = next(answer for pattern, answer in self.server.answers if re.search(pattern, self.path))
+        status, body, *headers = next(answer for pattern, answer in self.server.answers.items() if re.search(pattern, self.path))
         self.send_response(status)
-        for key, value in headers.items():
-            self.send_header(key, str(value))
+        for name, value in (headers[0] if headers else {}).items():
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(body.encode() if isinstance(body, str) else json.dumps(body).encode())
+        self.wfile.write(body.encode())
 
     def log_message(self, *_):
         pass
 
 
 class Web(Case):
-    """A server that needs no login."""
+    """A server with public profiles; answers = {pattern in the path: (status, body[, headers])}."""
 
     def setUp(self):
         super().setUp()
@@ -713,142 +711,96 @@ class Web(Case):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-        self.server.paths = []
         self.url = f"http://127.0.0.1:{self.server.server_port}"
-        self.get = partial(wrapped.anonymous, self.url)
-
-    def answers(self, *answers):
-        """(pattern, body[, status[, headers]]): the first pattern found in the path answers."""
-        self.server.answers = [(pattern, (rest[0] if rest else 200, body, rest[1] if rest[1:] else {})) for pattern, body, *rest in answers]
-
-    def gitlab_answers(self, *answers, name="Jörg [me]", counts=0):
-        self.answers(
-            *answers,
-            ("users[?]username=me", [{"id": 5, "name": name, "public_email": "me@example.com"}]),
-            ("users/5/contributed_projects", [{"id": 7, "path_with_namespace": "me/a"}]),
-            ("merge_requests|events", [], 200, {"X-Total": counts}),
-        )
 
 
 class Anonymous(Web):
-    def test_waits_until_the_limit_is_reset(self):
-        limits = {
-            "retry-after": (429, "slow down", {"Retry-After": 7}, 7),
-            "reset": (403, {"message": "API rate limit exceeded"}, {"X-RateLimit-Reset": 1042}, 43),
-            "neither": (403, {"message": "You have exceeded a secondary rate limit"}, {}, 10),
-            "busy": (502, "bad gateway", {}, 10),
-        }
-        for name, (status, body, headers, seconds) in limits.items():
-            with self.subTest(name):
-                self.answers(("x", body, status, headers))
-                waited = mock.patch("wrapped.sleep", side_effect=lambda _: self.answers(("x", {"ok": 1})))
-                with mock.patch("wrapped.time", return_value=1000), waited as sleep:
-                    self.assertEqual(self.get("x")[1], {"ok": 1})
-                sleep.assert_called_once_with(seconds)
+    def test_a_busy_server_is_asked_again(self):
+        for status in (429, 503):
+            self.server.answers = {"": (status, "")}
+            with mock.patch("wrapped.sleep", side_effect=lambda _: self.server.answers.update({"": (200, "fine")})) as waited:
+                self.assertEqual(wrapped.anonymous(self.url, "GitLab"), "fine")
+            waited.assert_called_once_with(10)
 
-    def test_does_not_wait_for_an_hour(self):
-        self.answers(("x", {"message": "API rate limit exceeded"}, 403, {"X-RateLimit-Reset": 4600}))
-        with mock.patch("wrapped.time", return_value=1000), mock.patch("wrapped.sleep") as sleep, self.assertRaisesRegex(SystemExit, "rate limit.*61 minutes"):
-            self.get("x")
-        sleep.assert_not_called()
+    def test_the_server_tells_how_long_to_wait(self):
+        self.server.answers = {"": (429, "", {"Retry-After": "7"})}
+        with mock.patch("wrapped.sleep", side_effect=lambda _: self.server.answers.update({"": (200, "fine")})) as waited:
+            wrapped.anonymous(self.url, "GitLab")
+        waited.assert_called_once_with(7)
+        self.server.answers = {"": (429, "", {"Retry-After": "3600"})}
+        with mock.patch("wrapped.sleep") as waited, self.assertRaisesRegex(SystemExit, "HTTP 429 .*try again later"):
+            wrapped.anonymous(self.url, "GitLab")
+        waited.assert_not_called()
 
-    def test_errors_name_address_and_reason(self):
-        self.answers(("gone", {"message": "404 Project Not Found"}, 404), ("page", "<html>"))
-        with self.assertRaisesRegex(SystemExit, f"{self.url}/gone: HTTP 404 .*Project"):
-            self.get("gone?secret=1")
-        with self.assertRaisesRegex(SystemExit, f"{self.url}/page: .*JSON"):
-            self.get("page")
-        with self.assertRaisesRegex(SystemExit, "http://127.0.0.1:1/x: .*refused"):
-            wrapped.anonymous("http://127.0.0.1:1", "x")
+    def test_a_server_that_stays_busy(self):
+        self.server.answers = {"": (503, "")}
+        with mock.patch("wrapped.sleep") as waited, self.assertRaisesRegex(SystemExit, "HTTP 503 .*try again later"):
+            wrapped.anonymous(self.url, "GitLab")
+        self.assertEqual([call.args[0] for call in waited.call_args_list], [10, 30, 60])
 
 
 class PublicGitHub(Web):
-    def github(self):
-        with mock.patch("builtins.print"):
-            return wrapped.public_github(self.get, "me", *YEAR)
+    def page(self, **days):
+        """A year as github.com shows it, from cell="day text of the tooltip"."""
+        cells = "".join(f'<td tabindex="0" data-date="{text[:10]}" id="{cell}" data-level="1" class="Day"></td>' for cell, text in days.items())
+        tips = "".join(f'<tool-tip id="tip-{cell}" for="{cell}" popover="manual" class="sr-only">{text[11:]}</tool-tip>\n' for cell, text in days.items())
+        return 200, f"<h2>\n 1,234\n contributions\n in 2025</h2><table>{cells}</table>{tips}"
 
-    def answers(self, *answers, total=2, counts=0, incomplete=False):
-        def found(*commits):
-            return {"total_count": total, "incomplete_results": incomplete, "items": commits}
+    def github(self, start=YEAR[0], end=YEAR[1]):
+        return wrapped.github_calendar(self.url, "me", start, end)
 
-        known = ("users/me$", {"login": "me"})
-        super().answers(known, *((pattern, found(*body), *rest) for pattern, body, *rest in answers), ("search/issues", {"total_count": counts}))
+    def test_contributions_per_day(self):
+        tips = {
+            "a": "2025-03-01 1,233 contributions on March 1st.",
+            "b": "2025-03-02 No contributions on March 2nd.",
+            "c": "2025-03-03 1 contribution on March 3rd.",
+        }
+        self.server.answers = {"^/users/me/contributions[?]from=2025-01-01&to=2025-12-31$": self.page(**tips)}
+        self.assertEqual(self.github(), {"name": "GitHub", "days": {"2025-03-01": 1233, "2025-03-03": 1}, "skipped": []})
 
-    def test_contributions(self):
-        self.answers(("search/commits", [github_commit("1", "2025-03-01T10:00:00.000+01:00"), github_commit("2", parents=2)]), counts=3)
-        found = self.github()
-        self.assertEqual(found["commits"], [("1", stamp("2025-03-01T10:00"), "x", None)])
-        self.assertEqual((found["name"], found["shas"], found["skipped"]), ("GitHub", {"1", "2"}, []))
-        self.assertEqual(found["counts"], {"prs": 3, "merged": 3, "issues": 3, "reviews": 3})
-        self.assertIn("author:me+author-date:2024-12-30..2026-01-01", str(self.server.paths))
+    def test_a_period_over_new_year_needs_two_pages(self):
+        self.server.answers = {
+            "from=2025": self.page(a="2025-06-15 1 contribution on June 15th.", b="2025-06-16 2 contributions on June 16th."),
+            "from=2026": self.page(a="2026-06-15 3 contributions on June 15th.", b="2026-06-16 4 contributions on June 16th."),
+        }
+        self.assertEqual(self.github(date(2025, 6, 16), date(2026, 6, 15))["days"], {"2025-06-16": 2, "2026-06-15": 3})
 
-    def test_all_pages(self):
-        more = {"Link": '<https://api.github.com/x?page=2>; rel="next"'}
-        self.answers(("commits.*[&]page=2$", [github_commit("2")]), ("commits", [github_commit("1")], 200, more))
-        self.assertEqual(self.github()["shas"], {"1", "2"})
-
-    def test_more_than_the_search_shows_is_split_by_date(self):
-        def answer(path):
-            first, last = map(date.fromisoformat, re.search(r"author-date:([\d-]+)[.][.]([\d-]+)", path).groups())
-            asked.append((first, last))
-            return {}, {"total_count": 5 * ((last - first).days + 1), "incomplete_results": False, "items": [github_commit(str(first))]}
-
-        asked, skipped = [], []
-        wrapped.search_commits(answer, "me", *YEAR, skipped)
-        final = [(first, last) for first, last in asked if (last - first).days < 200]
-        self.assertEqual([final[0][0], final[-1][1], skipped], [*YEAR, []])
-        self.assertTrue(all(before[1] + timedelta(1) == after[0] for before, after in zip(final, final[1:], strict=False)))
-
-    def test_what_the_search_leaves_out_is_reported(self):
-        self.answers(("commits", [github_commit("1")]), incomplete=True)
-        self.assertRegex(self.github()["skipped"][0], "^skipped .*2024-12-30")
-        skipped = []
-        self.answers(("commits", [github_commit("1")]), total=1001)
-        wrapped.search_commits(self.get, "me", YEAR[0], YEAR[0], skipped)
-        self.assertRegex(skipped[0], "^skipped .*2025-01-01")
+    def test_a_changed_page_is_an_error(self):
+        for body in ("<html>", self.page(a="2025-03-01 lots of work")[1]):
+            self.server.answers = {"": (200, body)}
+            with self.assertRaisesRegex(SystemExit, "users/me/contributions.*changed"):
+                self.github()
 
     def test_unknown_user(self):
-        Web.answers(self, ("users/me", {"message": "Not Found"}, 404))
-        with self.assertRaisesRegex(SystemExit, "users/me: HTTP 404"):
+        self.server.answers = {"": (404, "Not Found")}
+        with self.assertRaisesRegex(SystemExit, "users/me/contributions.*: HTTP 404 .*public GitHub profile"):
             self.github()
+
+    def test_unreachable(self):
+        with self.assertRaisesRegex(SystemExit, "http://127.0.0.1:1/users/me/.*refused"):
+            wrapped.github_calendar("http://127.0.0.1:1", "me", *YEAR)
 
 
 class PublicGitLab(Web):
-    def gitlab(self, start=YEAR[0], end=YEAR[1]):
-        return wrapped.public_gitlab(self.get, "me", start, end)
+    def gitlab(self, start, end):
+        return wrapped.gitlab_calendar(self.url, "me", start, end)
 
-    def test_contributions(self):
-        def commit(sha, name, email="some@example.com", **more):
-            return gitlab_commit(sha, email=email, **more) | {"author_name": name}
+    def test_contributions_per_day(self):
+        self.server.answers = {"^/users/me/calendar.json$": (200, '{"2025-06-15": 1, "2025-06-16": 2, "2026-06-15": 3}')}
+        today = date.today()
+        self.assertEqual(self.gitlab(today - timedelta(364), today)["skipped"], [])
+        found = self.gitlab(date(2025, 6, 16), date(2026, 6, 14))
+        self.assertEqual((found["name"], found["days"]), ("GitLab", {"2025-06-16": 2}))
 
-        rows = [commit("1", "jörg [ME]"), commit("2", "other", "Me@example.com"), commit("3", "Jörg [me] II"), commit("4", "Jörg [me]", parents=2)]
-        self.gitlab_answers(
-            ("projects/7/repository/commits", rows),
-            ("merge_requests.*reviewer_username=me", [], 200, {"X-Total": 4}),
-            ("merge_requests.*state=merged", [], 200, {"X-Total": 2}),
-            ("merge_requests", [], 200, {"X-Total": 3}),
-            ("users/5/events.*target_type=issue.*after=2024-12-31&before=2026-01-01", [], 200, {"X-Total": 5}),
-        )
-        found = self.gitlab()
-        self.assertEqual(([row[0] for row in found["commits"]], found["shas"]), (["1", "2"], {"1", "2", "4"}))
-        self.assertEqual((found["name"], found["counts"]), ("GitLab", {"prs": 3, "merged": 2, "issues": 5, "reviews": 4}))
+    def test_what_is_older_than_a_year_is_reported(self):
+        self.server.answers = {"": (200, "{}")}
+        self.assertRegex(self.gitlab(date(2020, 1, 1), date(2020, 12, 31))["skipped"][0], "^skipped .*last year")
 
-    def test_projects_gitlab_does_not_list_are_reported(self):
-        self.gitlab_answers(("commits", [gitlab_commit("1") | {"author_name": "me"}]))
-        self.assertRegex(" ".join(self.gitlab()["skipped"]), "^skipped .*last year")
-        self.assertEqual(self.gitlab(date.today() - timedelta(364), date.today())["skipped"], [])
-
-    def test_no_commits_under_that_name(self):
-        self.gitlab_answers(("commits", []))
-        self.assertRegex(self.gitlab(date.today() - timedelta(364), date.today())["skipped"][0], r"^skipped .*Jörg \[me\]")
-
-    def test_unknown_user_and_other_server(self):
-        self.answers(("users", []))
-        with self.assertRaisesRegex(SystemExit, "no user me"):
-            self.gitlab()
-        self.answers(("users", "not found", 404))
-        with self.assertRaisesRegex(SystemExit, "HTTP 404.*GitLab"):
-            self.gitlab()
+    def test_another_server(self):
+        for answer in ((200, "<html>"), (404, "Not Found")):
+            self.server.answers = {"": answer}
+            with self.assertRaisesRegex(SystemExit, "calendar.json: .*GitLab"):
+                self.gitlab(*YEAR)
 
 
 class Program(Forge):
@@ -1067,15 +1019,24 @@ class PublicProgram(Web):
         for name in ("git", "npx"):
             (self.bin / name).unlink()
         self.program("chromium", CHROME)
-        self.gitlab_answers(("commits", [gitlab_commit("1") | {"author_name": "x"}]), counts=2)
+        self.server.answers = {"users/me/": (200, '{"2025-03-01": 1, "2025-03-02": 2}'), "users/work/": (200, '{"2025-03-02": 3, "2025-04-01": 4}')}
 
-    def test_public(self):
-        done = self.wrapped("2025", "--public", f"{self.url}/me")
+    def test_profiles_are_added_up(self):
+        done = self.wrapped("2025", "--public", f"{self.url}/me", f"{self.url}/work")
         data = json.loads((self.tmp / "wrapped.json").read_text())
-        self.assertEqual((data["git"]["commits"], data["forges"]["prs"], data["ai"]["models"], data["first"]), (1, 2, [], None))
+        self.assertEqual(data["git"]["days"], {"2025-03-01": 1, "2025-03-02": 5, "2025-04-01": 4})
+        self.assertEqual((data["git"]["streak"], data["git"]["months"]["2025-03"], data["git"]["months"]["2025-05"]), (2, 6, 0))
+        self.assertEqual((data["forges"], data["ai"]["models"], data["first"]), ({"names": ["GitLab"], "contributions": 10}, [], None))
+        self.assertIn("10 contributions from 2025-01-01", done.stdout)
         self.assertEqual(done.stdout.splitlines()[-1], str(self.tmp / "wrapped.png"))
         self.assertFalse((self.home / ".config").exists())
         self.wrapped("--redraw")
+
+    def test_a_failing_profile_leaves_an_incomplete_image(self):
+        self.server.answers["users/gone/"] = (404, "Not Found")
+        done = self.wrapped("2025", "--public", f"{self.url}/me", f"{self.url}/gone", code=1)
+        self.assertTrue((self.tmp / "wrapped.png").exists())
+        self.assertIn("failed: GitLab gone@", done.stderr)
 
     def test_only_the_look_of_the_config_counts(self):
         config = self.home / ".config/coding-wrapped/config.toml"
@@ -1085,9 +1046,8 @@ class PublicProgram(Web):
         config.write_text("emails = []\ncolor = 1\n")
         self.assertIn("color", self.wrapped("--public", f"{self.url}/me", code=1).stderr)
 
-    def test_no_commits(self):
-        self.gitlab_answers(("commits", []))
-        self.assertRegex(self.wrapped("2025", "--public", f"{self.url}/me", code=1).stderr, "No public commits from 2025-01-01")
+    def test_no_contributions(self):
+        self.assertRegex(self.wrapped("2020", "--public", f"{self.url}/me", code=1).stderr, "No public contributions from 2020-01-01")
 
 
 class Texts(unittest.TestCase):

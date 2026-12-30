@@ -92,14 +92,16 @@ const estimated=ai.factor>1.005,about=estimated?"≈ ":"";
 const [bd,bc]=Object.entries(g.days).sort((a,b)=>b[1]-a[1])[0];
 const [from,to]=[start,end].map(d=>new Date(d)),year=start.slice(0,4);
 const period=start===`${year}-01-01`&&end===`${year}-12-31`?year:new Intl.DateTimeFormat(language,{day:"numeric",month:"short",year:"numeric",timeZone:"UTC"}).formatRange(from,to);
-const contributions=h.commits+h.prs+h.issues+h.reviews,activeDays=Object.keys(g.days).length,tokens=ai.models.length?total("tokens")*ai.factor:0;
+// Public profiles only tell contributions per day: no commits, no time of day.
+const isPublic=!g.hours,contributions=isPublic?h.contributions:h.commits+h.prs+h.issues+h.reviews,activeDays=Object.keys(g.days).length,tokens=ai.models.length?total("tokens")*ai.factor:0;
 const months=Object.keys(g.months).map(m=>date(m,{month:"short"}));
+const forges=esc(h.names.join(" + ")),active=counted(activeDays,"activeDay","activeDays"),hero=(v,l)=>`<div><b>${big(v)}</b><span class="sub">${l}</span></div>`;
 document.body.innerHTML=`<div class="head"><h1>${t("title")}</h1><span class="sub">${period}</span></div>
-<div class="heroes"><div><b>${big(g.commits)}</b><span class="sub">${counted(g.commits,"commit","commits")}</span></div>${h.names.length?`<div><b>${big(contributions)}</b><span class="sub">${t("contributions",{forges:esc(h.names.join(" + "))})}</span></div>`:""}</div>
-<div class="tiles">${tile(big(activeDays),counted(activeDays,"activeDay","activeDays"))+tile(big(g.streak),t("streak"))+(h.merged?tile(big(h.merged),counted(h.merged,"mergedPr","mergedPrs")):"")+tile(big(bc),t("bestDay",{date:date(bd)}))}</div>
-<div class="card"><h2>${t("perDay")}</h2>${heat()}</div>
-<div class="card"><h2>${t("perMonth")}</h2>${bars(Object.values(g.months),months,()=>true,92)}</div>
-<div class="card"><h2>${t("perHour")}</h2>${bars(g.hours,g.hours.map((_,h)=>h%3?"":String(h)),i=>i===g.hours.indexOf(Math.max(...g.hours)),48)}</div>
+<div class="heroes">${isPublic?hero(contributions,t(contributions===1?"publicContribution":"publicContributions",{forges}))+hero(activeDays,active):hero(g.commits,counted(g.commits,"commit","commits"))+(forges?hero(contributions,t("contributions",{forges})):"")}</div>
+<div class="tiles">${(isPublic?"":tile(big(activeDays),active))+tile(big(g.streak),t("streak"))+(h.merged?tile(big(h.merged),counted(h.merged,"mergedPr","mergedPrs")):"")+tile(big(bc),t("bestDay",{date:date(bd)}))}</div>
+<div class="card"><h2>${t(isPublic?"publicPerDay":"perDay")}</h2>${heat()}</div>
+<div class="card"><h2>${t(isPublic?"publicPerMonth":"perMonth")}</h2>${bars(Object.values(g.months),months,()=>true,92)}</div>
+${isPublic?"":`<div class="card"><h2>${t("perHour")}</h2>${bars(g.hours,g.hours.map((_,h)=>h%3?"":String(h)),i=>i===g.hours.indexOf(Math.max(...g.hours)),48)}</div>`}
 ${ai.models.length?`<div class="card"><h2>${t(estimated?"aiEstimated":"ai")}</h2>
 <div class="tiles" style="margin-bottom:6px;grid-template-columns:repeat(3,auto)">${tile(about+compact(tokens),counted(tokens,"token","tokens"))+tile(about+"$"+big(rough(total("cost")*ai.factor)),t("cost"))+tile(n(total("cached")/total("tokens")*100)+" %",t("cached"))}</div>
 <div class="sub">${t("measured",{date:date(ai.since)})}</div>

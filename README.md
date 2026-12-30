@@ -23,13 +23,13 @@ No config, no login, no clones: give it the addresses of your GitHub and GitLab 
 ./wrapped.py 2025 --public https://github.com/me
 ```
 
-This only needs Python and Chrome or Chromium. The image has no AI usage, and it shows less than your real year:
+This only needs Python and Chrome or Chromium, and takes seconds. The numbers are those of the contribution calendar on your profile page:
 
-- Only public work on default branches counts. Private repositories and commits that were never pushed are missing.
-- GitHub answers slowly without a login: expect a few minutes for a thousand commits. The estimate is printed at the start.
-- GitLab does not say whose account a commit belongs to. Commits count if their author has the name or the public email address of your profile, so a namesake in the same project counts too. If you commit under another name, none are found, and a `skipped` line says so.
-- GitLab only lists projects you contributed to in the last year, so earlier years are incomplete there.
-- Your own GitLab server works if it can be read without a login. GitHub Enterprise, Gitea and Forgejo do not; use the full mode for them.
+- Contributions are commits, pull requests, issues and reviews together. There is no time of day and no AI usage.
+- Private work counts if your profile shows it. On GitHub, turn on "Include private contributions on my profile" in your profile settings.
+- GitLab only shows the last year. A `skipped` line tells you if the period began earlier.
+- GitHub has no API for this without a login, so the page itself is read. If GitHub changes it, this stops with an error until it is adapted.
+- Your own GitLab server works if its profiles can be seen without a login. GitHub Enterprise, Gitea and Forgejo do not; use the full mode for them.
 
 If a config exists, only `color` and `language` are taken from it.
 
@@ -104,7 +104,7 @@ GitLab support has not been tried with a real login yet; only the response forma
 
 ## What is read, what leaves your machine
 
-With `--public`, only the public APIs of the servers you name are asked. Otherwise:
+With `--public`, only the public calendars of the profiles you name are read. Otherwise:
 
 - On each machine with AI usage, `npx` downloads a pinned version of [ccusage](https://github.com/ccusage/ccusage) and runs it. It is third-party code with access to your files.
 - `git` reads your clones. `gh` and `glab` talk to your servers with your logins.
