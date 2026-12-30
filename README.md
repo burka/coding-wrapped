@@ -14,7 +14,28 @@ Paste this into Claude Code, Codex, OpenCode or whatever you like, answer its qu
 
 > Clone https://github.com/burka/coding-wrapped, read its README and follow "For the coding agent" to draw my coding year.
 
+## Only your public profiles
+
+No config, no login, no clones: give it the addresses of your GitHub and GitLab profiles, one or several, and it draws them as one year.
+
+```sh
+./wrapped.py --public https://github.com/me https://gitlab.com/me
+./wrapped.py 2025 --public https://github.com/me
+```
+
+This only needs Python and Chrome or Chromium. The image has no AI usage, and it shows less than your real year:
+
+- Only public work on default branches counts. Private repositories and commits that were never pushed are missing.
+- GitHub answers slowly without a login: expect a few minutes for a thousand commits. The estimate is printed at the start.
+- GitLab does not say whose account a commit belongs to. Commits count if their author has the name or the public email address of your profile, so a namesake in the same project counts too. If you commit under another name, none are found, and a `skipped` line says so.
+- GitLab only lists projects you contributed to in the last year, so earlier years are incomplete there.
+- Your own GitLab server works if it can be read without a login. GitHub Enterprise, Gitea and Forgejo do not; use the full mode for them.
+
+If a config exists, only `color` and `language` are taken from it.
+
 ## For the coding agent
+
+If your human only wants their public profiles, ask for the addresses, follow [Only your public profiles](#only-your-public-profiles) and go on with step 6. Otherwise:
 
 1. Check the requirements below. Ask before installing anything.
 2. Run `./wrapped.py --help`. If the config file it names does not exist yet, run `./wrapped.py` once: the first run only creates it.
@@ -34,6 +55,7 @@ Paste this into Claude Code, Codex, OpenCode or whatever you like, answer its qu
 ```sh
 ./wrapped.py            # the last 365 days, today included
 ./wrapped.py 2025       # one calendar year
+./wrapped.py --public https://github.com/me   # only public profiles, see above
 ./wrapped.py --redraw   # only draw again, after changing color, language or card.html
 ```
 
@@ -81,6 +103,8 @@ git clone --bare --filter=blob:none <url> <name>.git
 GitLab support has not been tried with a real login yet; only the response formats were checked against gitlab.com. If something is off, please open an issue.
 
 ## What is read, what leaves your machine
+
+With `--public`, only the public APIs of the servers you name are asked. Otherwise:
 
 - On each machine with AI usage, `npx` downloads a pinned version of [ccusage](https://github.com/ccusage/ccusage) and runs it. It is third-party code with access to your files.
 - `git` reads your clones. `gh` and `glab` talk to your servers with your logins.

@@ -13,11 +13,14 @@ import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
+from functools import partial
 from itertools import count, dropwhile, takewhile
 from pathlib import Path
 from statistics import median
-from time import sleep
+from time import sleep, time
+from urllib.error import HTTPError
 from urllib.parse import quote
+from urllib.request import urlopen
 
 if sys.version_info < (3, 11):  # noqa: UP036
     sys.exit(f"Python 3.11 or newer is needed, this is {sys.version.split()[0]}: https://www.python.org/downloads/")
@@ -94,10 +97,13 @@ HOST_KEYS = {
 }
 
 
-def checked(config):
+LOOK = ("color", "language", "first_agent_commit")  # all that matters if nothing is read with the config
+
+
+def checked(config, needed=("emails", "hosts")):
     """The config, if every key is known and has the right type."""
     hosts = config.get("hosts") if isinstance(config.get("hosts"), dict) else {}
-    tables = [("", KEYS, {"emails": None, "hosts": None} | config)]
+    tables = [("", KEYS, dict.fromkeys(needed) | config)]
     tables += [(f" in [hosts.{json.dumps(name)}]", HOST_KEYS, host) for name, host in hosts.items() if isinstance(host, dict)]
     for where, keys, table in tables:
         for key, value in table.items():
@@ -130,9 +136,10 @@ def create_config():
     print(f"Created {CONFIG}\nCheck the email addresses, the logins and the directories with your repositories, add more machines, then run again.")
 
 
-def load_config():
+def load_config(only_look):
     try:
-        return checked(tomllib.loads(CONFIG.read_text(encoding="utf-8")))
+        config = tomllib.loads(CONFIG.read_text(encoding="utf-8")) if CONFIG.exists() else {}
+        return checked({key: config[key] for key in LOOK if key in config}, needed=()) if only_look else checked(config)
     except ValueError as error:
         sys.exit(f'{CONFIG}: {error}; example: emails = ["me@example.com"]')
 
@@ -145,21 +152,18 @@ def language_file(config):
     return HERE / "i18n" / f"{config.get('language', 'en')}.json"
 
 
-def missing(config, redraw):
+def missing(config):
     """Everything that has to be there first, and how to get it."""
-    texts, remote = language_file(config), [name for name in config["hosts"] if name != "local"]
+    texts, remote = language_file(config), [name for name in config.get("hosts", {}) if name != "local"]
     needs = [
         (os.access(".", os.W_OK), f"permission to write to {Path.cwd()}, where the image goes: run this in another directory"),
         (chrome(), "Chrome or Chromium, draws the image: https://www.google.com/chrome/"),
         (texts.exists(), f"{texts}: copy i18n/en.json to it and translate it, or change `language` in {CONFIG}"),
+        (shutil.which("git") or not config.get("hosts"), "git: https://git-scm.com/downloads"),
+        (shutil.which("gh") or not config.get("github"), "gh, reads [github]: https://cli.github.com"),
+        (shutil.which("glab") or not config.get("gitlab"), "glab, reads [gitlab]: https://gitlab.com/gitlab-org/cli"),
+        (shutil.which("ssh") or not remote, f"ssh, reads {', '.join(remote)}: https://www.openssh.com"),
     ]
-    if not redraw:
-        needs += [
-            (shutil.which("git"), "git: https://git-scm.com/downloads"),
-            (shutil.which("gh") or not config.get("github"), "gh, reads [github]: https://cli.github.com"),
-            (shutil.which("glab") or not config.get("gitlab"), "glab, reads [gitlab]: https://gitlab.com/gitlab-org/cli"),
-            (shutil.which("ssh") or not remote, f"ssh, reads {', '.join(remote)}: https://www.openssh.com"),
-        ]
     return [how for there, how in needs if not there]
 
 
@@ -194,19 +198,52 @@ def api(tool, host, path, env=None):
     return head, json.loads(body)
 
 
-def pages(tool, host, path, env=None):
-    """The items of all pages. GitLab does not tell how many there are, so one after the other."""
+def anonymous(root, path):
+    """The same from a public API, without a login."""
+    url = f"{root}/{path}"
+    where = url.partition("?")[0]
+    for wait in (10, 30, 60, None):
+        try:
+            with urlopen(url, timeout=60) as response:
+                return str(response.headers), json.load(response)
+        except HTTPError as error:
+            with error:
+                text, headers = error.read().decode(errors="replace"), error.headers
+            problem = f"{where}: HTTP {error.code} {error.reason} {' '.join(text.split())[:200] if text.startswith('{') else ''}".rstrip()
+            limited = error.code == 429 or "rate limit" in text.lower()
+            if not limited and error.code < 500:
+                break
+        except ValueError:
+            sys.exit(f"{where}: the answer is not JSON")
+        except OSError as error:
+            sys.exit(f"{where}: {error}")
+        if wait and limited:
+            until_reset = int(headers.get("X-RateLimit-Reset") or 0) - int(time()) + 1
+            wait = int(headers.get("Retry-After") or 0) or (until_reset if until_reset > 0 else wait)
+            if wait > 600:
+                sys.exit(f"{where}: rate limit reached, try again in {wait // 60 + 1} minutes")
+        if wait:
+            sleep(wait)
+    sys.exit(problem)
+
+
+def responses(get, path):
+    """The bodies of all pages. GitLab does not tell how many there are, so one after the other."""
     for page in count(1):
-        head, body = api(tool, host, f"{path}&per_page=100&page={page}", env)
-        yield from body
+        head, body = get(f"{path}&per_page=100&page={page}")
+        yield body
         if 'rel="next"' not in head:
             return
 
 
-def repo_commits(skipped, repo, *request):
+def pages(get, path):
+    return (item for body in responses(get, path) for item in body)
+
+
+def repo_commits(skipped, repo, get, path):
     """All commits of one repository; none if it is empty or gone, or blocked for this login, which is reported."""
     try:
-        return list(pages(*request))
+        return list(pages(get, path))
     except SystemExit as error:
         if re.search("HTTP (404|409|451)", str(error)):
             return []
@@ -230,13 +267,7 @@ def forge_result(name, found, counts, skipped, start, end):
     return {"name": name, "commits": commits, "shas": {row[0] for row in rows}, "counts": counts, "skipped": skipped}
 
 
-def github(host, login, start, end):
-    """Commits on default branches, cloned or not, plus the number of pull requests, issues and reviews."""
-    token = subprocess.run(["gh", "auth", "token", "--hostname", host, "--user", login], capture_output=True, text=True, check=False)
-    if token.returncode:
-        sys.exit(f"no login {login} on {host}: run `gh auth login --hostname {host}` ({' '.join(token.stderr.split())})")
-    env = os.environ | dict.fromkeys(("GH_TOKEN", "GH_ENTERPRISE_TOKEN"), token.stdout.strip())
-    since = start - timedelta(2)  # because of time zones; forge_result knows the exact period
+def github_counts(get, login, start, end):
     span = f"created:{start}..{end}"
     queries = {
         "prs": f"author:{login} is:pr {span}",
@@ -244,36 +275,105 @@ def github(host, login, start, end):
         "issues": f"author:{login} is:issue {span}",
         "reviews": f"reviewed-by:{login} -author:{login} is:pr {span}",
     }
-    counts = {key: api("gh", host, "search/issues?q=" + query.replace(" ", "+"), env)[1]["total_count"] for key, query in queries.items()}
-    repos = [r["full_name"] for r in pages("gh", host, "user/repos?sort=pushed", env) if (r["pushed_at"] or "") >= str(since)]
+    return {key: get("search/issues?q=" + query.replace(" ", "+"))[1]["total_count"] for key, query in queries.items()}
+
+
+def github_rows(found):
+    return [(c["sha"], c["commit"]["author"]["date"], c["commit"]["message"], len(c["parents"])) for c in found]
+
+
+def github(host, login, start, end):
+    """Commits on default branches, cloned or not, plus the number of pull requests, issues and reviews."""
+    token = subprocess.run(["gh", "auth", "token", "--hostname", host, "--user", login], capture_output=True, text=True, check=False)
+    if token.returncode:
+        sys.exit(f"no login {login} on {host}: run `gh auth login --hostname {host}` ({' '.join(token.stderr.split())})")
+    get = partial(api, "gh", host, env=os.environ | dict.fromkeys(("GH_TOKEN", "GH_ENTERPRISE_TOKEN"), token.stdout.strip()))
+    since = start - timedelta(2)  # because of time zones; forge_result knows the exact period
+    counts = github_counts(get, login, start, end)
+    repos = [r["full_name"] for r in pages(get, "user/repos?sort=pushed") if (r["pushed_at"] or "") >= str(since)]
     options, skipped = f"author={login}&since={since}T00:00:00Z", []
     with ThreadPoolExecutor(8) as pool:  # stays below GitHub's secondary rate limits
-        found = pool.map(lambda repo: repo_commits(skipped, repo, "gh", host, f"repos/{repo}/commits?{options}", env), repos)
-        rows = [(c["sha"], c["commit"]["author"]["date"], c["commit"]["message"], len(c["parents"])) for repo in found for c in repo]
+        found = pool.map(lambda repo: repo_commits(skipped, repo, get, f"repos/{repo}/commits?{options}"), repos)
+        rows = github_rows(c for repo in found for c in repo)
     return forge_result("GitHub", rows, counts, skipped, start, end)
 
 
-def gitlab(host, login, start, end, emails):
-    """Commits on all branches, cloned or not, plus the number of merge requests, issues and reviews."""
-    since = start - timedelta(2)  # because of time zones; forge_result knows the exact period
+def search_commits(get, login, start, end, skipped):
+    """All public commits of a login. The search shows only 1000 per question, so a longer list is split by date."""
+    answers = responses(get, f"search/commits?q=author:{login}+author-date:{start}..{end}&sort=author-date")
+    first = next(answers)
+    if first["total_count"] > 1000 and start < end:
+        middle = start + (end - start) // 2
+        return search_commits(get, login, start, middle, skipped) + search_commits(get, login, middle + timedelta(1), end, skipped)
+    if first["total_count"] > 1000 or first["incomplete_results"]:
+        skipped.append(f"skipped some commits from {start} to {end}: GitHub's search does not show all")
+    return first["items"] + [commit for body in answers for commit in body["items"]]
+
+
+def public_github(get, login, start, end):
+    """What everybody can see: commits on the default branches of all public repositories, and the usual numbers."""
+    get(f"users/{login}")  # the search does not say that a login does not exist
+    counts, skipped = github_counts(get, login, start, end), []
+    first, last = start - timedelta(2), end + timedelta(1)  # because of time zones; forge_result knows the exact period
+    total = get(f"search/commits?q=author:{login}+author-date:{first}..{last}&per_page=1")[1]["total_count"]
+    print(f"GitHub {login}: {counted(total, 'commit')}, forks included; without a login that takes about {counted(total // 700 + 1, 'minute')}", flush=True)
+    return forge_result("GitHub", github_rows(search_commits(get, login, first, last, skipped)), counts, skipped, start, end)
+
+
+def gitlab_counts(get, login, start, end, issues):
     span = f"created_after={start}&created_before={end + timedelta(1)}"
     queries = {
         "prs": f"merge_requests?scope=all&author_username={login}&{span}",
         "merged": f"merge_requests?scope=all&author_username={login}&state=merged&{span}",
-        "issues": f"issues?scope=created_by_me&{span}",  # gitlab.com refuses scope=all here
+        "issues": issues,
         "reviews": f"merge_requests?scope=all&reviewer_username={login}&not%5Bauthor_username%5D={login}&{span}",
     }
-    totals = {key: re.search(r"(?im)^x-total: (\d+)", api("glab", host, f"{query}&per_page=1")[0]) for key, query in queries.items()}
-    counts = {key: int(total[1]) if total else sys.exit(f"no number of {key} in the answer") for key, total in totals.items()}
-    projects = [(p["path_with_namespace"], p["id"]) for p in pages("glab", host, f"projects?membership=true&simple=true&last_activity_after={since}")]
-    # `author` is a regular expression that minds the case.
-    authors = [quote("".join(f"[{c}]" if c.lower() == c.upper() else f"[{c.lower()}{c.upper()}]" for c in email), safe="") for email in emails]
-    paths = [(name, f"projects/{number}/repository/commits?all=true&author={author}&since={since}") for name, number in projects for author in authors]
-    skipped = []
+    totals = {key: re.search(r"(?im)^x-total: (\d+)", get(f"{query}&per_page=1")[0]) for key, query in queries.items()}
+    return {key: int(total[1]) if total else sys.exit(f"no number of {key} in the answer") for key, total in totals.items()}
+
+
+def gitlab_rows(get, projects, options, authors, is_own, skipped):
+    """The commits of some authors, given by name or address, in all these projects."""
+    # `author` is a regular expression that minds the case, and may match more than wanted.
+    patterns = [quote("".join(f"[{c.lower()}{c.upper()}]" if c.isascii() and c.isalnum() else ".*" for c in author), safe="") for author in authors]
+    paths = [(p["path_with_namespace"], f"projects/{p['id']}/repository/commits?{options}&author={pattern}") for p in projects for pattern in patterns]
     with ThreadPoolExecutor(8) as pool:
-        found = [c for repo in pool.map(lambda path: repo_commits(skipped, path[0], "glab", host, path[1]), paths) for c in repo]
-    own = {email.lower() for email in emails}
-    rows = [(c["id"], c["authored_date"], c["message"], len(c["parent_ids"])) for c in found if c["author_email"].lower() in own]
+        found = {c["id"]: c for repo in pool.map(lambda path: repo_commits(skipped, path[0], get, path[1]), paths) for c in repo}
+    return [(c["id"], c["authored_date"], c["message"], len(c["parent_ids"])) for c in found.values() if is_own(c)]
+
+
+def gitlab(host, login, start, end, emails):
+    """Commits on all branches, cloned or not, plus the number of merge requests, issues and reviews."""
+    get = partial(api, "glab", host)
+    since = start - timedelta(2)  # because of time zones; forge_result knows the exact period
+    issues = f"issues?scope=created_by_me&created_after={start}&created_before={end + timedelta(1)}"  # gitlab.com refuses scope=all here
+    counts = gitlab_counts(get, login, start, end, issues)
+    projects = pages(get, f"projects?membership=true&simple=true&last_activity_after={since}")
+    own, skipped = {email.lower() for email in emails}, []
+    rows = gitlab_rows(get, projects, f"all=true&since={since}", emails, lambda c: c["author_email"].lower() in own, skipped)
+    return forge_result("GitLab", rows, counts, sorted(set(skipped)), start, end)
+
+
+def public_gitlab(get, login, start, end):
+    """What everybody can see: commits on the default branches of the projects GitLab lists for a user, and the usual numbers."""
+    try:
+        users = get(f"users?username={login}")[1]
+    except SystemExit as error:
+        sys.exit(f"{error}; is this a GitLab server? Only those and github.com can be read without a login")
+    user = users[0] if users else sys.exit(f"no user {login}")
+    # The list of issues needs a login, the events do not; their days are exclusive.
+    issues = f"users/{user['id']}/events?action=created&target_type=issue&after={start - timedelta(1)}&before={end + timedelta(1)}"
+    counts = gitlab_counts(get, login, start, end, issues)
+    projects = pages(get, f"users/{user['id']}/contributed_projects?simple=true")
+    # GitLab does not tell whose commit it is, only the name and address in it.
+    authors, skipped = [user["name"], *filter(None, [user.get("public_email")])], []
+    own = {author.lower() for author in authors}
+    since = start - timedelta(2)  # because of time zones; forge_result knows the exact period
+    rows = gitlab_rows(get, projects, f"since={since}", authors, lambda c: not own.isdisjoint((c["author_name"].lower(), c["author_email"].lower())), skipped)
+    if not rows:
+        skipped.append(f"skipped commits: none found by {' or '.join(authors)}, which is how GitLab knows {login}")
+    if start < date.today() - timedelta(366):
+        skipped.append("skipped projects without a contribution in the last year: GitLab does not list them")
     return forge_result("GitLab", rows, counts, sorted(set(skipped)), start, end)
 
 
@@ -358,6 +458,8 @@ def summarize(config, hosts, forges, start, end, today):
     # Hosts first: the subject git knows is the right one.
     commits = unique_commits([row for source in [*hosts, *forges] for row in source["commits"]], start, end)
     if not commits:
+        if "emails" not in config:
+            sys.exit(f"No public commits from {start} to {end}")
         sys.exit(f"No commits by {', '.join(config['emails'])} from {start} to {end}: check {CONFIG}")
     days = [day for h in hosts for day in h["usage"]]
     first = min((c for h in hosts for c in h["agent_commits"]), default=None)
@@ -383,12 +485,27 @@ def listed(value):
     return [value] if isinstance(value, str) else value
 
 
-def collect(config, start, end):
-    """What the hosts and the forges found, and why the others failed."""
+def configured(config, start, end):
+    """What to call for every host and login."""
     emails = config["emails"]
     sources = {name: (scan, name, host, start, end, emails) for name, host in config["hosts"].items()}
     sources |= {f"GitHub {login}@{host}": (github, host, login, start, end) for host, logins in config.get("github", {}).items() for login in listed(logins)}
     sources |= {f"GitLab {login}@{host}": (gitlab, host, login, start, end, emails) for host, login in config.get("gitlab", {}).items()}
+    return sources
+
+
+def public(profiles, start, end):
+    """What to call for every (server, login)."""
+    sources = {}
+    for server, login in profiles:
+        host = server.partition("://")[2]
+        name, read, root = ("GitHub", public_github, "https://api.github.com") if host == "github.com" else ("GitLab", public_gitlab, f"{server}/api/v4")
+        sources[f"{name} {login}@{host}"] = (read, partial(anonymous, root), login, start, end)
+    return sources
+
+
+def collect(sources):
+    """What the hosts and the forges found, and why the others failed."""
     print(f"Reading {', '.join(sources)}; this can take a few minutes.", flush=True)
     found, failures = {}, []
     with ThreadPoolExecutor(len(sources)) as pool:
@@ -443,11 +560,11 @@ def saved():
     sys.exit(f"{DATA} {problem}: run {sys.argv[0]} without --redraw first")
 
 
-def make(config, year):
+def make(config, year, profiles):
     """Reads everything and draws it, even if something failed; that is told at the end."""
     today = date.today()
     start, end = period(year, today)
-    hosts, forges, failures = collect(config, start, end)
+    hosts, forges, failures = collect(public(profiles, start, end) if profiles else configured(config, start, end))
     try:
         if not hosts + forges:
             sys.exit("Nothing could be read, so there is no image.")
@@ -470,25 +587,43 @@ def make(config, year):
         sys.exit("Fix that and run again: the image is incomplete.")
 
 
+def profile(url):
+    """(server, login) of the address of a profile page."""
+    parts = re.fullmatch(r"(?:(https?)://)?(?:www\.)?([\w-]+(?:\.[\w-]+)+(?::\d+)?)/([\w.-]+)/?", url, re.ASCII)
+    if not parts:
+        raise argparse.ArgumentTypeError(f"{url} is not the address of a profile such as https://github.com/me; a year goes before --public")
+    return f"{parts[1] or 'https'}://{parts[2].lower()}", parts[3]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=f"config: {CONFIG}")
     parser.add_argument("year", nargs="?", type=int, help="January to December of that year instead of the last 365 days")
     parser.add_argument("--redraw", action="store_true", help=f"reuse {DATA}, for trying out colors and card.html")
+    parser.add_argument(
+        "--public",
+        nargs="+",
+        type=profile,
+        metavar="URL",
+        help="read only these public GitHub and GitLab profiles, such as https://github.com/me: no login, no AI usage",
+    )
     args = parser.parse_args()
+    if args.redraw and args.public:
+        parser.error("--redraw draws the last run again, whatever was read: leave out --public")
     if args.redraw and args.year:
         parser.error("--redraw draws the last run again, whatever its period: leave out the year")
     if args.year is not None and not 1970 <= args.year <= date.today().year:
         parser.error(f"the year has to be between 1970 and {date.today().year}")
-    if not CONFIG.exists():
+    only_look = args.redraw or bool(args.public)
+    if not only_look and not CONFIG.exists():
         return create_config()
-    config = load_config()
-    if needed := missing(config, args.redraw):
+    config = load_config(only_look)
+    if needed := missing(config):
         sys.exit("\n".join(["Missing:", *needed]))
     if args.redraw:
         draw(saved(), config)
         print(IMAGE.resolve())
     else:
-        make(config, args.year)
+        make(config, args.year, args.public)
 
 
 if __name__ == "__main__":
