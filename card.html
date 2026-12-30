@@ -5,69 +5,85 @@
 body{width:540px;background:#0b0b0b;color:#efefef;font:15px/1.3 system-ui,sans-serif;padding:16px 20px}
 h1{font-size:21px;font-weight:600}h2{font-size:17px;font-weight:600;margin-bottom:8px}
 .sub{color:#a8a8a8}
-.heroes{display:grid;grid-template-columns:1fr 1fr;margin:6px 0 12px}
-.heroes b{display:block;font-size:70px;font-weight:700;line-height:1.1;letter-spacing:-2.5px}
+.heroes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:20px;margin:6px 0 12px}
+.heroes b{display:block;font-size:70px;font-weight:700;line-height:1.1;letter-spacing:-2.5px;white-space:nowrap}
 .tiles{display:grid;grid-template-columns:repeat(4,auto);justify-content:space-between;margin-bottom:14px}
 .tiles b{display:block;font-size:27px;line-height:1.15;letter-spacing:-.5px}
 .card{background:#191919;border-radius:14px;padding:10px 16px;margin-top:8px}
 svg{display:block;width:100%}svg text{fill:#a8a8a8;font-size:14px}svg text.v{fill:#efefef;font-size:13px}svg text.d{font-size:9px}
 .head{display:flex;justify-content:space-between;align-items:baseline}
-.key{display:inline-block;width:11px;height:11px;border-radius:3px;margin:0 6px 0 14px}
-.row{display:grid;grid-template-columns:112px 1fr 66px 66px;gap:8px;align-items:center;height:18.5px;white-space:nowrap}
+.legend{display:flex;flex-wrap:wrap;gap:0 14px;margin-bottom:3px}.legend span{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.key{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:6px}
+.row{display:grid;grid-template-columns:112px 1fr 66px 72px;gap:8px;align-items:center;height:18.5px;white-space:nowrap}
 .row span:first-child{overflow:hidden;text-overflow:ellipsis}.row i{display:block;height:12px;border-radius:0 4px 4px 0}.row span:nth-child(n+3){text-align:right}
 .note{color:#a8a8a8;font-size:14px;margin-top:8px}.first{text-align:center;margin-top:12px}
 </style><body><script>
-const {git:g,github:h,ai,first,year,color,language,texts}=/*DATA*/;
-const W=468;
+const {start,end,git:g,forges:h,ai,first,color,language,texts}=/*DATA*/;
+const W=468,DAY=864e5;
 document.documentElement.lang=language;document.documentElement.style.setProperty("--accent",color);
-const t=(key,values={})=>texts[key].replace(/{(\w+)}/g,(_,k)=>values[k]);
-const date=(iso,o={day:"numeric",month:"short"})=>new Date(iso).toLocaleDateString(language,{...o,timeZone:"UTC"}),M=[...Array(12)].map((_,m)=>date(Date.UTC(year,m,1),{month:"short"}));
-const n=x=>Math.round(x).toLocaleString(language),short=x=>x.toLocaleString(language,{notation:"compact",maximumSignificantDigits:2}),rough=x=>Number(x.toPrecision(2)),sum=a=>a.reduce((x,y)=>x+y,0);
+const t=(key,values={})=>texts[key].replace(/{(\w+)}/g,(_,k)=>values[k]),counted=(x,one,many)=>t(x===1?one:many);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+const date=(iso,o={day:"numeric",month:"short"})=>new Date(iso).toLocaleDateString(language,{...o,timeZone:"UTC"});
+const n=x=>Math.round(x).toLocaleString(language),rough=x=>Number(x.toPrecision(2)),sum=a=>a.reduce((x,y)=>x+y,0);
+const compact=(x,digits=2)=>x.toLocaleString(language,{notation:"compact",maximumSignificantDigits:digits});
+// Exact as long as it fits: big() for headline numbers, tight() for narrow columns.
+const big=x=>x<1e5?n(x):compact(x,3),tight=x=>x<1e4?n(x):compact(x);
 const tile=(v,l)=>`<div><b>${v}</b><span class="sub">${l}</span></div>`;
-// Vertical bars; labelled(i) says which carry their value.
+// Vertical bars; labelled(i) says which carry their value. If the values are wider than the bars, only the highest one does.
 function bars(values,labels,labelled,H){
- const w=W/labels.length,max=Math.max(...values);
+ const w=W/labels.length,max=Math.max(...values),crowded=values.some((v,i)=>labelled(i)&&tight(v).length*7>w);
  let o=`<line x1="0" x2="${W}" y1="${H}" y2="${H}" stroke="#474747"/>`;
  labels.forEach((l,i)=>{const h=values[i]/max*(H-17),x=i*w+w/2,y=H-h;
   o+=`<rect x="${i*w+w*.14}" y="${y}" width="${w*.72}" height="${h}" rx="3" fill="var(--accent)"/>`;
   if(l)o+=`<text x="${x}" y="${H+15}" text-anchor="middle">${l}</text>`;
-  if(labelled(i))o+=`<text class="v" x="${Math.max(21,Math.min(W-21,x))}" y="${y-4}" text-anchor="middle">${n(values[i])}</text>`});
+  const half=tight(values[i]).length*3.8; // keeps the outermost values inside the chart
+  if(values[i]&&(crowded?i===values.indexOf(max):labelled(i)))o+=`<text class="v" x="${Math.max(half,Math.min(W-half,x))}" y="${y-4}" text-anchor="middle">${tight(values[i])}</text>`});
  return `<svg viewBox="0 0 ${W} ${H+19}">${o}</svg>`}
-// Two weeks per column, so the whole year fits a phone in one strip; weekends are labelled in the accent color.
+// Two weeks per column, so a whole year fits a phone in one strip; weekends are labelled in the accent color.
 function heat(){
  const ramp=["40%,#191919","65%,#191919","100%,#fff","65%,#fff","35%,#fff"].map(m=>`color-mix(in oklab,var(--accent) ${m})`),v=Object.values(g.days).sort((a,b)=>a-b),steps=[.2,.4,.6,.8].map(p=>v[Math.floor(v.length*p)]);
- const first=new Date(Date.UTC(year,0,1)),start=(first.getUTCDay()+6)%7,left=15,cell=(W-left)/Math.ceil((start+366)/14),tall=10.2;
+ const from=Date.parse(start),days=(Date.parse(end)-from)/DAY+1,offset=(new Date(from).getUTCDay()+6)%7,left=15,cell=(W-left)/Math.ceil((offset+days)/14),tall=10.2;
  // January 1st, 2024 was a Monday.
  let o=[...Array(14)].map((_,row)=>`<text class="d" x="4" y="${18+row*tall+7}" text-anchor="middle"${row%7>4?` style="fill:var(--accent)"`:""}>${date(Date.UTC(2024,0,1+row),{weekday:"narrow"})}</text>`).join("");
- for(let i=0,d;(d=new Date(+first+i*864e5)).getUTCFullYear()===year;i++){
-   const c=g.days[d.toISOString().slice(0,10)]||0,p=i+start,x=left+Math.floor(p/14)*cell;
+ for(let i=0;i<days;i++){
+   const d=new Date(from+i*DAY),c=g.days[d.toISOString().slice(0,10)]||0,p=i+offset,x=left+Math.floor(p/14)*cell;
    o+=`<rect x="${x}" y="${18+p%14*tall}" width="${cell-2.5}" height="${tall-2.5}" rx="2.5" style="fill:${c?ramp[steps.filter(t=>c>=t).length]:"#2a2a2a"}"/>`;
-   if(d.getUTCDate()===1)o+=`<text x="${x}" y="13">${M[d.getUTCMonth()]}</text>`}
+   // A month is named where it begins, also if the period misses only its first days; in the last column there is no room.
+   if((d.getUTCDate()===1||!i&&d.getUTCDate()<4)&&x<W-30)o+=`<text x="${x}" y="13">${date(d,{month:"short"})}</text>`}
  return `<svg viewBox="0 0 ${W} ${18+14*tall}">${o}</svg>`}
 // Model versions are folded into their family: claude-opus-5-5 and -5-6 are both Claude Opus.
-const family=m=>m.split(/[-:]/).filter(w=>!/\d/.test(w)).slice(0,2).map(w=>w==="gpt"?"GPT":w[0].toUpperCase()+w.slice(1)).join(" ")||m;
+// Provider prefixes such as "openrouter/anthropic/" or "us.anthropic." say where a model ran, not which one it was.
+const bare=m=>m.slice(m.lastIndexOf("/")+1).replace(/^([\w-]+\.)?anthropic\./,"");
+const family=m=>bare(m).split(/[-:]/).filter(w=>w&&!/\d/.test(w)).slice(0,2).map(w=>w==="gpt"?"GPT":w[0].toUpperCase()+w.slice(1)).join(" ")||bare(m);
 const total=k=>sum(ai.models.map(m=>m[k])),used=a=>sum(ai.models.filter(m=>m.agent===a).map(m=>m.tokens)),agents=[...new Set(ai.models.map(m=>m.agent))].sort((a,b)=>used(b)-used(a));
-const agentColor=a=>["var(--accent)","#b4b4b4","#6e6e6e"][Math.min(2,agents.indexOf(a))],agentName=a=>a==="claude"?"Claude Code":a[0].toUpperCase()+a.slice(1);
+const agentColor=a=>["var(--accent)","#b4b4b4","#6e6e6e"][Math.min(2,agents.indexOf(a))],agentName=a=>a==="claude"?"Claude Code":a.slice(0,1).toUpperCase()+a.slice(1);
 function models(){
  const by={};
  for(const m of ai.models){const f=by[m.agent+family(m.model)]??={name:family(m.model),agent:m.agent,tokens:0,cost:0};f.tokens+=m.tokens;f.cost+=m.cost}
  const all=Object.values(by).filter(f=>f.tokens>=total("tokens")/1000).sort((a,b)=>b.tokens-a.tokens);
- return all.map(f=>`<div class="row"><span>${f.name}</span><i style="width:${f.tokens/all[0].tokens*100}%;background:${agentColor(f.agent)}"></i><span>${short(f.tokens)}</span><span class="sub">$${n(f.cost)}</span></div>`).join("")}
-const legend=()=>agents.filter(a=>used(a)>=total("tokens")/200).map(a=>`<i class="key" style="background:${agentColor(a)}"></i>${agentName(a)} ${n(used(a)/total("tokens")*100)} %`).join("");
+ return all.map(f=>`<div class="row"><span>${esc(f.name)}</span><i style="width:${f.tokens/all[0].tokens*100}%;background:${agentColor(f.agent)}"></i><span>${compact(f.tokens)}</span><span class="sub">$${tight(f.cost)}</span></div>`).join("")}
+const legend=()=>agents.filter(a=>used(a)>=total("tokens")/200).map(a=>`<span><i class="key" style="background:${agentColor(a)}"></i>${esc(agentName(a))} ${n(used(a)/total("tokens")*100)} %</span>`).join("");
 const estimated=ai.factor>1.005,about=estimated?"≈ ":"";
 const [bd,bc]=Object.entries(g.days).sort((a,b)=>b[1]-a[1])[0];
-document.body.innerHTML=`<h1>${t("title",{year})}</h1>
-<div class="heroes"><div><b>${n(g.commits)}</b><span class="sub">${t("commits")}</span></div>${h.commits?`<div><b>${n(h.commits+(h.prs||0)+(h.issues||0)+(h.reviews||0))}</b><span class="sub">${t("contributions")}</span></div>`:""}</div>
-<div class="tiles">${tile(n(Object.keys(g.days).length),t("activeDays"))+tile(n(g.streak),t("streak"))+(h.merged?tile(n(h.merged),t("mergedPrs")):"")+tile(n(bc),t("bestDay",{date:date(bd)}))}</div>
+const [from,to]=[start,end].map(d=>new Date(d)),year=start.slice(0,4);
+const period=start===`${year}-01-01`&&end===`${year}-12-31`?year:new Intl.DateTimeFormat(language,{day:"numeric",month:"short",year:"numeric",timeZone:"UTC"}).formatRange(from,to);
+const contributions=h.commits+h.prs+h.issues+h.reviews,activeDays=Object.keys(g.days).length,tokens=ai.models.length?total("tokens")*ai.factor:0;
+const months=Object.keys(g.months).map(m=>date(m,{month:"short"}));
+document.body.innerHTML=`<div class="head"><h1>${t("title")}</h1><span class="sub">${period}</span></div>
+<div class="heroes"><div><b>${big(g.commits)}</b><span class="sub">${counted(g.commits,"commit","commits")}</span></div>${h.names.length?`<div><b>${big(contributions)}</b><span class="sub">${t("contributions",{forges:esc(h.names.join(" + "))})}</span></div>`:""}</div>
+<div class="tiles">${tile(big(activeDays),counted(activeDays,"activeDay","activeDays"))+tile(big(g.streak),t("streak"))+(h.merged?tile(big(h.merged),counted(h.merged,"mergedPr","mergedPrs")):"")+tile(big(bc),t("bestDay",{date:date(bd)}))}</div>
 <div class="card"><h2>${t("perDay")}</h2>${heat()}</div>
-<div class="card"><h2>${t("perMonth")}</h2>${bars(g.months,M,()=>true,92)}</div>
+<div class="card"><h2>${t("perMonth")}</h2>${bars(Object.values(g.months),months,()=>true,92)}</div>
 <div class="card"><h2>${t("perHour")}</h2>${bars(g.hours,g.hours.map((_,h)=>h%3?"":String(h)),i=>g.hours[i]===Math.max(...g.hours),48)}</div>
-${ai.models.length?`<div class="card"><h2>${t(estimated?"aiEstimated":"ai",{year})}</h2>
-<div class="tiles" style="margin-bottom:6px;grid-template-columns:repeat(3,auto)">${tile(about+short(total("tokens")*ai.factor),t("tokens"))+tile(about+"$"+n(rough(total("cost")*ai.factor)),t("cost"))+tile(n(total("cached")/total("tokens")*100)+" %",t("cached"))}</div>
-<div class="head sub" style="margin-bottom:3px"><span>${t("measured",{date:date(ai.since)})}</span><span>${legend()}</span></div>
+${ai.models.length?`<div class="card"><h2>${t(estimated?"aiEstimated":"ai")}</h2>
+<div class="tiles" style="margin-bottom:6px;grid-template-columns:repeat(3,auto)">${tile(about+compact(tokens),counted(tokens,"token","tokens"))+tile(about+"$"+big(rough(total("cost")*ai.factor)),t("cost"))+tile(n(total("cached")/total("tokens")*100)+" %",t("cached"))}</div>
+<div class="sub">${t("measured",{date:date(ai.since)})}</div>
+<div class="legend sub">${legend()}</div>
 ${models()}
 ${estimated?`<div class="note">${t("note",{date:date(ai.since)})}</div>`:""}</div>`:""}
-${first?`<div class="note first">${t("first",{agent:first.agent,date:date(first.day,{day:"numeric",month:"long",year:"numeric"})})}</div>`:""}
+${first?`<div class="note first">${t("first",{agent:esc(first.agent),date:date(first.day,{day:"numeric",month:"long",year:"numeric"})})}</div>`:""}
 <div class="note first">github.com/burka/coding-wrapped</div>`;
+// "1,23 Mio." at headline size is wider than its column in some languages.
+for(const b of document.querySelectorAll(".heroes b"))for(let size=70;b.scrollWidth>b.clientWidth&&size>30;)b.style.fontSize=`${size-=2}px`;
 document.body.dataset.height=document.documentElement.scrollHeight;
 </script></body></html>
