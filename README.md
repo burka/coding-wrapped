@@ -2,7 +2,9 @@
 
 Your coding year as one phone-sized image: commits from every machine and any Git server, plus what your AI agents used.
 
-GitHub, GitHub Enterprise, GitLab, Gitea, Forgejo, your own server or never pushed at all: every repository you have cloned counts. For GitHub and GitHub Enterprise, pull requests, issues, reviews and repositories you have not cloned come on top.
+![Example](example.png)
+
+GitHub, GitHub Enterprise, GitLab, Gitea, Forgejo, your own server or never pushed at all: every repository you have cloned counts. For GitHub, GitHub Enterprise and GitLab, pull requests or merge requests, issues, reviews and repositories you have not cloned come on top.
 
 **State of things:** I had Claude code this to the best of my knowledge and belief, but have not reviewed every line. Use it at your own risk: as it is, or as a template for whatever you like.
 
@@ -15,33 +17,35 @@ Paste this into Claude Code, Codex, OpenCode or whatever you like, answer its qu
 ## For the coding agent
 
 1. Check the requirements below. Ask before installing anything.
-2. Run `./wrapped.py --help`. If the config file it names does not exist yet, run `./wrapped.py` once to create it.
-3. Find out what you can yourself: other addresses in `~/.gitconfig` and the files it includes, logins in `gh auth status`, machines in `~/.ssh/config`, agent directories such as `~/.claude*`.
+2. Run `./wrapped.py --help`. If the config file it names does not exist yet, run `./wrapped.py` once: the first run only creates it.
+3. Find out what you can yourself: other addresses in `~/.gitconfig` and the files it includes, logins in `gh auth status` and `glab auth status`, machines in `~/.ssh/config`, agent directories such as `~/.claude*`.
 4. Ask your human, with your findings as suggestions:
    - Which email addresses are yours? Old and work ones count too.
-   - Which Git servers do you use? Repositories on GitHub and GitHub Enterprise are found through `gh`, those on any other server only if they are cloned on one of the machines. Offer to clone missing ones.
-   - Which other machines do you code on, and should their repositories count, their AI usage, or both? Do not connect to a machine before they agree.
+   - Which Git servers and accounts do you use? GitHub, GitHub Enterprise and GitLab are read through their APIs. Repositories on any other server count only if they are cloned on one of the machines. Offer to clone missing ones (see [Repositories you have not cloned](#repositories-you-have-not-cloned)).
+   - Which other machines do you code on, and should their repositories count, their AI usage, or both? Do not connect to a machine before they agree, and tell them that ccusage is downloaded and run there.
    - Which language (see `i18n/`) and which color?
    - Should the image show the day of their first commit with a coding agent? Yes by default; `first_agent_commit = false` hides it.
-5. Write the answers to the config file and run `./wrapped.py`. It can take a few minutes. Lines starting with `skipped` name repositories git could not read; tell your human if one of them matters.
+5. Write the answers to the config file and run `./wrapped.py` again. It can take a few minutes. Lines starting with `skipped` name what could not be read, and failed sources are listed at the end; tell your human if one of them matters.
 6. Look at `wrapped.png` and show it. Name the day "Measured since" was set to and ask whether it fits; if not, set `usage_since`. If the first commit with a coding agent is shown, check that day too.
 7. Leave sharing to your human: do not upload the image or commit the config anywhere.
 
 ## By hand
 
 ```sh
-./wrapped.py            # this year
-./wrapped.py 2025       # another year
+./wrapped.py            # the last 365 days, today included
+./wrapped.py 2025       # one calendar year
 ./wrapped.py --redraw   # only draw again, after changing color, language or card.html
 ```
 
-The result is `wrapped.png` in the current directory; the numbers behind it are in `wrapped.json`.
+The first run only creates the config. Check it, then run again. The result is `wrapped.png` in the current directory; the numbers behind it are in `wrapped.json`.
 
-**Needs** Python 3.11+, git, Node.js (for [ccusage](https://github.com/ccusage/ccusage)) and Chrome or Chromium. Optional: [`gh`](https://cli.github.com), logged in, for the GitHub extras. Other machines need Python, git and Node.js, and SSH access with a key.
+If a machine or server fails, the rest is still finished and drawn. The failed sources are listed at the end and the exit code is 1: the image is incomplete then.
+
+**Needs** Linux or macOS (Windows is untested), Python 3.11+, git, Node.js (for [ccusage](https://github.com/ccusage/ccusage)) and Chrome or Chromium. Optional, logged in: [`gh`](https://cli.github.com) for GitHub, [`glab`](https://gitlab.com/gitlab-org/cli) for GitLab. Other machines need Python, git and Node.js, and SSH access with a key.
 
 ## Configure
 
-The first run creates `~/.config/coding-wrapped/config.toml` from your git and `gh` settings. It lists your email addresses and, per machine, which directories are searched for repositories and AI logs:
+The first run creates `~/.config/coding-wrapped/config.toml` from your git and `gh` settings. It lists your email addresses, your accounts and, per machine, which directories are searched for repositories and AI logs:
 
 ```toml
 emails = ["me@example.com", "me@work.example"]
@@ -49,8 +53,11 @@ color = "#e76624"
 language = "en"
 first_agent_commit = true
 
-[github]
-"github.com" = "me"
+[github]  # host = login, or a list of logins
+"github.com" = ["me", "me-at-work"]
+
+[gitlab]  # host = username, one account per host
+"gitlab.com" = "me"
 
 [hosts.local]
 repos = ["~"]
@@ -58,17 +65,35 @@ agents = { CLAUDE_CONFIG_DIR = ["~/.claude*/"] }
 
 [hosts."me@server.example.com"]
 repos = ["~/work", "/srv/git"]
+usage = false  # repositories only: no AI logs or prompt history are read there
 ```
 
 Repositories that were never pushed anywhere count too. Hidden system directories such as `~/.local` are skipped unless you list a path inside them.
 
+## Repositories you have not cloned
+
+GitHub and GitLab are read through their APIs: only the time, message and SHA of your commits, nothing is cloned. For any other server, clone the history without the files into a directory that is searched:
+
+```sh
+git clone --bare --filter=blob:none <url> <name>.git
+```
+
+GitLab support has not been tried with a real login yet; only the response formats were checked against gitlab.com. If something is off, please open an issue.
+
+## What is read, what leaves your machine
+
+- On each machine with AI usage, `npx` downloads a pinned version of [ccusage](https://github.com/ccusage/ccusage) and runs it. It is third-party code with access to your files.
+- `git` reads your clones. `gh` and `glab` talk to your servers with your logins.
+- Your code and chats stay where they are. Only commit IDs, times, subjects, line counts, agent names and token totals are read from other machines.
+- Nothing is uploaded. But the finished image reveals your working hours, your AI spend and possibly the day you first used a coding agent, so look at it before you share it.
+
 ## How it counts
 
-- A commit counts once, however many clones it is in. Merges are left out, except in the total next to it, which counts like GitHub does.
-- Claude Code deletes logs after 30 days by default. The first complete day is found automatically, and the time before it is estimated from the size of your commits. If you only started during the year, nothing is estimated for the time before: the start is the first trace of an agent in your commits, Claude Code's prompt history or the logs. If the complete day is wrong, set `usage_since`. To keep logs longer, raise `cleanupPeriodDays` in `~/.claude/settings.json`.
-- The first commit with a coding agent is the oldest one of yours, in any year, that carries an agent's mark such as `Co-Authored-By: Claude`. Only clones are searched. Agents that leave no mark are not found.
+- The period is the last 365 days, or the calendar year you name.
+- A commit counts once, however many clones, worktrees or submodules it is in: same checksum, or, after a rebase or cherry-pick, same author time and subject. Merges are left out, except in the contributions total, which counts them like GitHub does.
+- Claude Code deletes logs after 30 days by default. The first complete day is found automatically, and the time before it is estimated from the size of your commits. If you only started during the period, nothing is estimated for the time before: the start is the first trace of an agent in your commits, Claude Code's prompt history or the logs. If the complete day is wrong, set `usage_since = 2026-03-01`; it only applies if it lies in the period. To keep logs longer, raise `cleanupPeriodDays` in `~/.claude/settings.json`.
+- The first commit with a coding agent is the oldest one of yours, from any time up to the end of the period, that carries an agent's mark such as `Co-Authored-By: Claude`. Only clones are searched. Agents that leave no mark are not found.
 - Models with less than 0.1 % of the tokens are not listed, but count in the totals.
-- Your code and chats stay where they are. Only commit times, subjects, line counts, agent names and token totals are read from other machines.
 
 ## Fork and customize
 
@@ -76,9 +101,13 @@ This is deliberately small, so there are few options and no plugin system. Fork 
 
 - `card.html`: look
 - `i18n/`: texts; copy `en.json` to add a language
-- `wrapped.py`: config, GitHub, statistics
+- `wrapped.py`: config, GitHub and GitLab, statistics
 - `scan.py`: what is read on each machine
+
+Run the tests with `python3 -m unittest`.
 
 ## License
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) or [WTFPL](LICENSE-WTFPL), whichever you like. Do what the fuck you want, but don't blame me: no warranty.
+
+Contributions are accepted under all three licences.
