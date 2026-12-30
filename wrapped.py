@@ -10,14 +10,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from itertools import count, dropwhile, takewhile
 from pathlib import Path
 from statistics import median
 from urllib.parse import quote
+
+if sys.version_info < (3, 11):  # noqa: UP036
+    sys.exit(f"Python 3.11 or newer is needed, this is {sys.version.split()[0]}: https://www.python.org/downloads/")
+import tomllib  # noqa: E402
 
 HERE = Path(__file__).parent
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "coding-wrapped/config.toml"
@@ -34,8 +37,11 @@ first_agent_commit = true  # show the day of your first commit with a coding age
 # usage_since = {year}-01-01
 
 # Optional extras: pull requests, issues, reviews and repositories you have not cloned. Clones count from any git server.
-[github]  # host = login, as in `gh auth status`
+[github]  # host = login or [logins], as in `gh auth status`
 {github}
+
+# [gitlab]  # host = username, one per host, as in `glab auth status`
+# "gitlab.com" = "me"
 
 # One block per machine: "local" or anything ssh accepts.
 # repos: searched recursively, clones without a remote count too. [] = no repos.
@@ -46,7 +52,52 @@ agents = {{ CLAUDE_CONFIG_DIR = ["~/.claude*/", "~/.config/claude/"] }}
 
 # [hosts."me@server.example.com"]
 # repos = ["~/work"]
+# usage = false  # do not read AI logs there
 """
+
+
+def is_text(value):
+    return isinstance(value, str) and bool(value)
+
+
+def is_list(value):
+    return isinstance(value, list) and all(map(is_text, value))
+
+
+def is_table(value, *checks):
+    return isinstance(value, dict) and all(any(check(v) for check in checks) for v in value.values())
+
+
+# Every key of the config, what it has to be, and an example.
+KEYS = {
+    "emails": (lambda v: is_list(v) and v, 'emails = ["me@example.com"]'),
+    "color": (is_text, 'color = "#e76624"'),
+    "language": (is_text, 'language = "en"'),
+    "first_agent_commit": (lambda v: isinstance(v, bool), "first_agent_commit = true"),
+    "usage_since": (lambda v: type(v) is date, "usage_since = 2025-01-31"),
+    "github": (lambda v: is_table(v, is_text, is_list), '`"github.com" = "login"` below `[github]`'),
+    "gitlab": (lambda v: is_table(v, is_text), '`"gitlab.com" = "username"` below `[gitlab]`'),
+    "hosts": (lambda v: is_table(v, lambda host: isinstance(host, dict)) and v, '`[hosts.local]` or `[hosts."me@server.example.com"]`'),
+}
+HOST_KEYS = {
+    "repos": (is_list, 'repos = ["~"]'),
+    "agents": (lambda v: is_table(v, is_list), 'agents = { CLAUDE_CONFIG_DIR = ["~/.claude"] }'),
+    "usage": (lambda v: isinstance(v, bool), "usage = false"),
+}
+
+
+def checked(config):
+    """The config, if every key is known and has the right type."""
+    tables = [("", KEYS, {"emails": None, "hosts": None} | config)]
+    tables += [(f" in [hosts.{json.dumps(name)}]", HOST_KEYS, host) for name, host in config.get("hosts", {}).items() if isinstance(host, dict)]
+    for where, keys, table in tables:
+        for key, value in table.items():
+            if key not in keys:
+                sys.exit(f"{CONFIG}: unknown key `{key}`{where}; there are {', '.join(keys)} (names with dots need quotes)")
+            valid, example = keys[key]
+            if not valid(value):
+                sys.exit(f"{CONFIG}: `{key}`{where} is {'missing' if value is None else 'wrong'}; example: {example}")
+    return config
 
 
 def run(cmd, **kw):
@@ -56,24 +107,50 @@ def run(cmd, **kw):
     return done
 
 
+def create_config():
+    def output(*cmd):
+        return subprocess.run(cmd, capture_output=True, text=True, check=False).stdout.strip() if shutil.which(cmd[0]) else ""
+
+    email = output("git", "config", "--global", "user.email")
+    logins = {}
+    for host, login in re.findall(r"Logged in to (\S+) account (\S+)", output("gh", "auth", "status")):
+        logins.setdefault(host, []).append(login)
+    github = "\n".join(f"{json.dumps(host)} = {json.dumps(names if len(names) > 1 else names[0])}" for host, names in logins.items())
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(TEMPLATE.format(email=json.dumps(email) if email else "", year=date.today().year, github=github or '# "github.com" = "me"'))
+    print(f"Created {CONFIG}\nCheck the email addresses, the logins and the directories with your repositories, add more machines, then run again.")
+
+
 def load_config():
-    if not CONFIG.exists():
-        email = subprocess.run(["git", "config", "--global", "user.email"], capture_output=True, text=True, check=False).stdout.strip()
-        status = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, check=False) if shutil.which("gh") else None
-        logins = re.findall(r"Logged in to (\S+) account (\S+)", status.stdout + status.stderr) if status else []
-        CONFIG.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG.write_text(
-            TEMPLATE.format(
-                email=json.dumps(email) if email else "",
-                year=date.today().year,
-                github="\n".join(f'"{host}" = "{login}"' for host, login in dict(logins).items()),
-            )
-        )
-        print(f"Created {CONFIG}: add more machines and addresses there.")
-    config = tomllib.loads(CONFIG.read_text())
-    if not config["emails"]:
-        sys.exit(f"No email address: set `emails` in {CONFIG}")
-    return config
+    try:
+        return checked(tomllib.loads(CONFIG.read_text(encoding="utf-8")))
+    except ValueError as error:
+        sys.exit(f'{CONFIG}: {error}; example: emails = ["me@example.com"]')
+
+
+def chrome():
+    return next(filter(None, map(shutil.which, CHROMES)), None)
+
+
+def language_file(config):
+    return HERE / "i18n" / f"{config.get('language', 'en')}.json"
+
+
+def missing(config, redraw):
+    """Everything that has to be installed or written first, and how to get it."""
+    texts, remote = language_file(config), [name for name in config["hosts"] if name != "local"]
+    needs = [
+        (chrome(), "Chrome or Chromium, draws the image: https://www.google.com/chrome/"),
+        (texts.exists(), f"{texts}: copy i18n/en.json to it and translate it, or change `language` in {CONFIG}"),
+    ]
+    if not redraw:
+        needs += [
+            (shutil.which("git"), "git: https://git-scm.com/downloads"),
+            (shutil.which("gh") or not config.get("github"), "gh, reads [github]: https://cli.github.com"),
+            (shutil.which("glab") or not config.get("gitlab"), "glab, reads [gitlab]: https://gitlab.com/gitlab-org/cli"),
+            (shutil.which("ssh") or not remote, f"ssh, reads {', '.join(remote)}: https://www.openssh.com"),
+        ]
+    return [how for there, how in needs if not there]
 
 
 def period(year, today):
@@ -81,27 +158,24 @@ def period(year, today):
 
 
 def scan(name, host, start, end, emails):
-    job = {
-        "start": str(start),
-        "end": str(end),
-        "emails": emails,
-        "repos": host.get("repos", []),
-        "agents": host.get("agents", {}),
-        "usage": host.get("usage", True),
-    }
-    args = ["python3", "-", json.dumps(job)]
-    done = run(args if name == "local" else ["ssh", "-C", "-o", "BatchMode=yes", name, shlex.join(args)], input=(HERE / "scan.py").read_text())
-    for line in dict.fromkeys(done.stderr.splitlines()):
-        if line.startswith("skipped"):
-            print(f"{name}: {line}", file=sys.stderr)
-    return json.loads(done.stdout)
+    job = {"start": str(start), "end": str(end), "emails": emails, "repos": host.get("repos", []), "agents": host.get("agents", {})}
+    job["usage"] = host.get("usage", True)
+    python = ["-", json.dumps(job)]
+    cmd = [sys.executable, *python] if name == "local" else ["ssh", "-C", "-o", "BatchMode=yes", name, shlex.join(["python3", *python])]
+    done = subprocess.run(cmd, input=(HERE / "scan.py").read_text(encoding="utf-8"), capture_output=True, encoding="utf-8", check=False)
+    lines = list(dict.fromkeys(done.stderr.splitlines()))
+    if done.returncode:
+        reason = "\n".join(line for line in lines if not line.startswith("skipped"))
+        sys.exit(f"{reason}; check `ssh {name}`" if done.returncode == 255 else reason)
+    return json.loads(done.stdout) | {"skipped": [line for line in lines if line.startswith("skipped")]}
 
 
 def api(tool, host, path, env=None):
     """Headers and body of a response from `gh` or `glab`."""
     done = subprocess.run([tool, "api", "-i", "--hostname", host, path], capture_output=True, encoding="utf-8", check=False, env=env)
     if done.returncode:
-        sys.exit(f"{path.partition('?')[0]}: {' '.join(done.stderr.split())}")
+        login = f"; run `{tool} auth login --hostname {host}`" if "HTTP 401" in done.stderr else ""
+        sys.exit(f"{path.partition('?')[0]}: {' '.join(done.stderr.split())}{login}")
     head, _, body = done.stdout.replace("\r\n", "\n").partition("\n\n")
     return head, json.loads(body)
 
@@ -284,44 +358,112 @@ def listed(value):
     return [value] if isinstance(value, str) else value
 
 
-def collect(config, start, end, today):
-    print(f"Reading {', '.join([*config['hosts'], *config.get('github', {})])}; this can take a few minutes.", flush=True)
-    with ThreadPoolExecutor() as pool:
-        hosts = [pool.submit(scan, name, host, start, end, config["emails"]) for name, host in config["hosts"].items()]
-        forges = [pool.submit(github, host, login, start, end) for host, logins in config.get("github", {}).items() for login in listed(logins)]
-        forges += [pool.submit(gitlab, host, login, start, end, config["emails"]) for host, login in config.get("gitlab", {}).items()]
-        answers = [f.result() for f in forges]
-        for line in (line for forge in answers for line in forge["skipped"]):
-            print(line, file=sys.stderr)
-        return summarize(config, [f.result() for f in hosts], answers, start, end, today)
+def collect(config, start, end):
+    """What the hosts and the forges found, and why the others failed."""
+    emails = config["emails"]
+    sources = {name: (scan, name, host, start, end, emails) for name, host in config["hosts"].items()}
+    sources |= {f"GitHub {login}@{host}": (github, host, login, start, end) for host, logins in config.get("github", {}).items() for login in listed(logins)}
+    sources |= {f"GitLab {login}@{host}": (gitlab, host, login, start, end, emails) for host, login in config.get("gitlab", {}).items()}
+    print(f"Reading {', '.join(sources)}; this can take a few minutes.", flush=True)
+    found, failures = {}, []
+    with ThreadPoolExecutor(len(sources)) as pool:
+        running = {pool.submit(*call): name for name, call in sources.items()}
+        for done in as_completed(running):
+            name = running[done]
+            try:
+                found[name] = done.result()
+            except (Exception, SystemExit) as error:  # the others may still succeed
+                failures.append(f"{name}: {error if isinstance(error, SystemExit) else repr(error)}")
+                print(f"{name}: failed", flush=True)
+                continue
+            print(f"{name}: {counted(len(found[name]['commits']), 'commit')}", flush=True)
+            for line in found[name]["skipped"]:
+                print(f"{name}: {line}", file=sys.stderr)
+    # In the order of the config, whoever was first.
+    hosts, forges = ([found[name] for name, call in sources.items() if name in found and (call[0] is scan) == is_host] for is_host in (True, False))
+    return hosts, forges, failures
 
 
-def draw(data, language):
-    texts = HERE / "i18n" / f"{language}.json"
-    if not texts.exists():
-        sys.exit(f"No texts for language {language!r}: copy i18n/en.json to {texts} and translate it.")
-    data |= {"language": language, "texts": json.loads(texts.read_text())}
-    chrome = next(filter(None, map(shutil.which, CHROMES)), None) or sys.exit("Chrome or Chromium is needed to draw the image.")
+def counted(number, what):
+    return f"{number:,} {what}{'' if number == 1 else 's'}"
+
+
+def draw(data, config):
+    data |= {"color": config.get("color", "#e76624"), "language": config.get("language", "en")}
+    data["texts"] = json.loads(language_file(config).read_text(encoding="utf-8"))
+    if not config.get("first_agent_commit", True):
+        data["first"] = None
     with tempfile.TemporaryDirectory(dir=".") as tmp:
         page = Path(tmp).resolve() / "card.html"
-        page.write_text((HERE / "card.html").read_text().replace("/*DATA*/", json.dumps(data).replace("<", "\\u003c")))
-        base = [chrome, "--headless", "--disable-gpu", "--hide-scrollbars", f"--user-data-dir={page.parent}/profile"]
+        card = (HERE / "card.html").read_text(encoding="utf-8")
+        page.write_text(card.replace("/*DATA*/", json.dumps(data).replace("<", "\\u003c")), encoding="utf-8")
+        base = [chrome(), "--headless", "--disable-gpu", "--hide-scrollbars", f"--user-data-dir={page.parent}/profile"]
         dom = run([*base, "--window-size=540,800", "--dump-dom", page.as_uri()]).stdout
         height = re.search(r'data-height="(\d+)"', dom) or sys.exit("card.html did not render: open it in a browser and check the console.")
         run([*base, f"--window-size=540,{height[1]}", "--force-device-scale-factor=3", f"--screenshot={IMAGE.resolve()}", page.as_uri()])
 
 
-if __name__ == "__main__":
+def saved():
+    """The data of the last run."""
+    try:
+        data = json.loads(DATA.read_text(encoding="utf-8"))
+        if {"start", "end", "git", "forges", "ai", "first"} <= data.keys():
+            return data
+        problem = "is from an older version"
+    except FileNotFoundError:
+        problem = "does not exist here"
+    except (ValueError, AttributeError):
+        problem = "is damaged"
+    sys.exit(f"{DATA} {problem}: run {sys.argv[0]} without --redraw first")
+
+
+def make(config, year):
+    """Reads everything and draws it, even if something failed; that is told at the end."""
+    today = date.today()
+    start, end = period(year, today)
+    hosts, forges, failures = collect(config, start, end)
+    try:
+        if not hosts + forges:
+            sys.exit("Nothing could be read, so there is no image.")
+        data = summarize(config, hosts, forges, start, end, today)
+        DATA.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        draw(dict(data), config)
+        print(f"{counted(data['git']['commits'], 'commit')} from {start} to {end}")
+        ai, skipped = data["ai"], sum(len(source["skipped"]) for source in hosts + forges)
+        if ai["models"]:
+            print(
+                f"AI usage measured since {ai['since']}"
+                + (f", extrapolated to the time before by a factor of {ai['factor']:.2f}" if ai["factor"] > 1.005 else "")
+            )
+        if skipped:
+            print(f"{skipped} skipped, see above")
+    finally:
+        print("".join(f"\nfailed: {failure}" for failure in failures), file=sys.stderr, end="\n" if failures else "")
+    print(IMAGE.resolve())
+    if failures:
+        sys.exit("Fix that and run again: the image is incomplete.")
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=f"config: {CONFIG}")
     parser.add_argument("year", nargs="?", type=int, help="January to December of that year instead of the last 365 days")
     parser.add_argument("--redraw", action="store_true", help=f"reuse {DATA}, for trying out colors and card.html")
-    args, config = parser.parse_args(), load_config()
-    if not args.redraw:
-        today = date.today()
-        start, end = period(args.year, today)
-        DATA.write_text(json.dumps(collect(config, start, end, today), indent=1))
-    data = json.loads(DATA.read_text()) | {"color": config.get("color", "#e76624")}
-    if not config.get("first_agent_commit", True):
-        data["first"] = None
-    draw(data, config.get("language", "en"))
-    print(IMAGE.resolve())
+    args = parser.parse_args()
+    if args.redraw and args.year:
+        parser.error("--redraw draws the last run again, whatever its period: leave out the year")
+    if args.year is not None and not 1970 <= args.year <= date.today().year:
+        parser.error(f"the year has to be between 1970 and {date.today().year}")
+    if not CONFIG.exists():
+        return create_config()
+    config = load_config()
+    if needed := missing(config, args.redraw):
+        sys.exit("\n".join(["Missing:", *needed]))
+    if args.redraw:
+        draw(saved(), config)
+        print(IMAGE.resolve())
+    else:
+        make(config, args.year)
+
+
+if __name__ == "__main__":
+    main()

@@ -3,11 +3,13 @@
 import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from datetime import date, datetime
 from pathlib import Path
@@ -297,7 +299,8 @@ class Scan(Case):
         self.assertRegex(done.stderr, r"(?m)^skipped .*broken/\.git: ")
 
     def test_runs_on_python_3_8(self):
-        ast.parse((HERE / "scan.py").read_text(), feature_version=(3, 8))
+        for name in ("scan.py", "wrapped.py"):  # wrapped.py says that it needs a newer one
+            ast.parse((HERE / name).read_text(), feature_version=(3, 8))
 
 
 class Agents(Case):
@@ -566,6 +569,194 @@ class GitLab(Forge):
         self.assertEqual(found["shas"], {"1", "2"})
         self.assertEqual(len(found["skipped"]), 1)
         self.assertIn("work/b", found["skipped"][0])
+
+
+class Program(Forge):
+    """The whole program, with a fake Chrome and a fake ssh that knows two machines."""
+
+    CONFIG = 'emails = ["me@example.com"]\n[hosts.local]\nrepos = ["{repos}"]\n'
+
+    def setUp(self):
+        super().setUp()
+        draw = 'case "$a" in --dump-dom) echo "<body data-height=\\"100\\">";; --screenshot=*) echo png > "${a#--screenshot=}";; esac'
+        self.program("chromium", f"for a; do {draw}; done")
+        self.program("ssh", 'case "$4" in down) echo "connection refused" >&2; exit 255;; esac; exec /bin/sh -c "$5"')
+        self.config = self.home / ".config/coding-wrapped/config.toml"
+        self.image, self.data = self.tmp / "wrapped.png", self.tmp / "wrapped.json"
+
+    def configure(self, more="", text=CONFIG):
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(text.replace("{repos}", str(self.repos)) + more)
+
+    def wrapped(self, *args, code=0):
+        done = subprocess.run([sys.executable, HERE / "wrapped.py", *args], cwd=self.tmp, env=self.env, capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        return done
+
+    def test_year(self):
+        self.commit("a", "x")
+        self.configure()
+        done = self.wrapped("2025")
+        self.assertTrue(self.image.exists())
+        data = json.loads(self.data.read_text())
+        self.assertEqual((data["start"], data["end"], data["git"]["commits"]), ("2025-01-01", "2025-12-31", 1))
+        self.assertIn("local: ", done.stdout)
+        self.assertRegex(done.stdout, "1 commit.* 2025-01-01 .*2025-12-31")
+        self.assertEqual((done.stdout.splitlines()[-1], done.stderr), (str(self.image), ""))
+
+    def test_last_365_days(self):
+        self.commit("a", "x", when=datetime.now().astimezone().isoformat(timespec="seconds"))
+        self.configure()
+        self.wrapped()
+        data = json.loads(self.data.read_text())
+        self.assertEqual((date.fromisoformat(data["end"]) - date.fromisoformat(data["start"])).days, 364)
+
+    def test_first_run_creates_the_config_and_stops(self):
+        (self.home / ".gitconfig").write_text("[user]\nemail = me@example.com\n")
+        logins = [("github.com", "me"), ("github.com", "work"), ("git.example.com", "me")]
+        lines = "; ".join(f'echo "  Logged in to {host} account {login} (keyring)"' for host, login in logins)
+        self.program("gh", lines)
+        done = self.wrapped()
+        self.assertIn(str(self.config), done.stdout)
+        self.assertIn("run again", done.stdout)
+        self.assertFalse(self.data.exists() or self.image.exists() or (self.home / "npx-args").exists())
+        config = tomllib.loads(self.config.read_text())
+        self.assertEqual((config["emails"], config["github"]), (["me@example.com"], {"github.com": ["me", "work"], "git.example.com": "me"}))
+        self.assertIn("# [gitlab]", self.config.read_text())
+        self.assertIn("usage = false", self.config.read_text())
+        created = self.config.read_text()
+        wrapped.checked(config)
+        self.assertEqual(created, self.config.read_text())
+
+    def test_first_run_without_git_and_gh(self):
+        for name in ("git", "gh"):
+            (self.bin / name).unlink()
+        self.wrapped()
+        self.assertEqual(tomllib.loads(self.config.read_text())["emails"], [])
+        self.assertIn("emails", self.wrapped(code=1).stderr)
+
+    def test_config_errors(self):
+        local = "[hosts.local]\n"
+        mail = 'emails = ["me@example.com"]\n'
+        cases = {
+            "emails = me@example.com": "line 1",
+            local: "emails",
+            "emails = []\n" + local: "emails",
+            'emails = "me@example.com"\n' + local: "emails",
+            mail: "hosts",
+            mail + "[hosts]\n": "hosts",
+            mail + "colour = 1\n" + local: "colour",
+            mail + "color = 1\n" + local: "color",
+            mail + 'usage_since = "2025-01-01"\n' + local: "usage_since",
+            mail + 'first_agent_commit = "no"\n' + local: "first_agent_commit",
+            mail + '[github]\ngithub.com = "me"\n' + local: "github",
+            mail + "[gitlab]\n'gitlab.com' = ['me']\n" + local: "gitlab",
+            mail + local + 'repos = "~"\n': "repos",
+            mail + local + 'repo = ["~"]\n': "repo",
+            mail + local + 'usage = "no"\n': "usage",
+            mail + local + 'agents = ["~/.codex"]\n': "agents",
+            mail + '[hosts.server.example.com]\nrepos = ["~"]\n': "example",
+        }
+        for text, key in cases.items():
+            with self.subTest(text):
+                self.configure(text=text)
+                message = self.wrapped(code=1).stderr
+                self.assertEqual(len(message.splitlines()), 1, message)
+                self.assertIn(str(self.config), message)
+                self.assertIn(key, message.replace(str(self.config), ""))
+
+    def test_everything_missing_is_listed_at_once(self):
+        for name in ("git", "gh", "glab", "ssh"):
+            (self.bin / name).unlink()
+        config = {"language": "xx", "github": {"github.com": "me"}, "gitlab": {"gitlab.com": "me"}, "hosts": {"local": {}, "server": {}}}
+        with mock.patch.object(wrapped, "CHROMES", ()):
+            lines = wrapped.missing(config, redraw=False)
+            self.assertEqual(len(wrapped.missing(config, redraw=True)), 2)
+        self.assertEqual(len(lines), 6)
+        for word in ("git", "Chrome", "xx.json", "gh", "glab", "ssh"):
+            self.assertTrue(any(word in line for line in lines), word)
+
+    def test_only_what_the_config_needs_is_missing(self):
+        for name in ("gh", "glab", "ssh"):
+            (self.bin / name).unlink()
+        self.assertEqual(wrapped.missing({"github": {}, "hosts": {"local": {}}}, redraw=False), [])
+
+    def test_missing_program_stops_before_reading(self):
+        self.configure('[github]\n"github.com" = "me"\n')
+        (self.bin / "gh").unlink()
+        self.assertIn("https://cli.github.com", self.wrapped("2025", code=1).stderr)
+        self.assertFalse((self.home / "npx-args").exists())
+
+    def test_a_failing_host_leaves_an_incomplete_image(self):
+        self.commit("a", "x")
+        self.configure('[hosts.down]\nrepos = ["~"]\n[hosts.server]\nusage = false\n[github]\n"github.com" = ["me", "stranger"]\n')
+        self.answers(("search/issues", {"total_count": 2}), ("user/repos", []))
+        done = self.wrapped("2025", code=1)
+        self.assertTrue(self.image.exists())
+        data = json.loads(self.data.read_text())
+        self.assertEqual((data["git"]["commits"], data["forges"]["names"], data["forges"]["prs"]), (1, ["GitHub"], 2))
+        self.assertRegex(done.stderr, r"(?s)down: connection refused.*`ssh down`")
+        self.assertIn("gh auth login --hostname github.com", done.stderr)
+        self.assertIn("the image is incomplete", done.stderr.splitlines()[-1])
+
+    def test_nothing_succeeds(self):
+        self.configure(text='emails = ["me@example.com"]\n[hosts.down]\n')
+        done = self.wrapped("2025", code=1)
+        self.assertIn("connection refused", done.stderr)
+        self.assertFalse(self.image.exists() or self.data.exists())
+
+    def test_no_commits_names_the_failed_host_too(self):
+        self.configure("[hosts.down]\n")
+        done = self.wrapped("2025", code=1)
+        self.assertIn("connection refused", done.stderr)
+        self.assertIn("me@example.com", done.stderr)
+        self.assertFalse(self.image.exists())
+
+    def test_skipped_is_reported_and_counted(self):
+        self.commit("a", "x")
+        self.configure(text=self.CONFIG.replace('["{repos}"]', '["{repos}", "~/typo"]'))
+        done = self.wrapped("2025")
+        self.assertIn("local: skipped ~/typo", done.stderr)
+        self.assertRegex(done.stdout, "(?i)skipped.* 1|1 skipped")
+
+    def test_estimate_is_announced(self):
+        self.commit("a", "x", when="2025-02-01T10:00:00+01:00")
+        self.commit("a", "y\n\nCo-Authored-By: Claude <noreply@anthropic.com>", when="2025-01-02T10:00:00+01:00")
+        self.commit("a", "z", when="2025-07-02T10:00:00+02:00")
+        self.program("npx", f"echo '{json.dumps({'daily': [used('2025-07-01')]})}'")
+        self.configure()
+        self.assertRegex(self.wrapped("2025").stdout, "2025-07-01.*3")
+
+    def test_redraw(self):
+        self.commit("a", "x")
+        self.configure()
+        self.assertIn("wrapped.json", self.wrapped("--redraw", code=1).stderr)
+        self.wrapped("2025")
+        self.image.unlink()
+        self.wrapped("--redraw")
+        self.assertTrue(self.image.exists())
+        self.assertIn("--redraw", self.wrapped("--redraw", "2025", code=2).stderr)
+        for old in ('{"year": 2025, "git": {}}', "{"):
+            self.data.write_text(old)
+            self.assertIn("without --redraw", self.wrapped("--redraw", code=1).stderr)
+
+    def test_impossible_year(self):
+        for year in ("0", "25", "99999"):
+            self.assertIn("year", self.wrapped(year, code=2).stderr)
+
+
+class Texts(unittest.TestCase):
+    def test_every_language_has_the_keys_of_the_card(self):
+        card = (HERE / "card.html").read_text(encoding="utf-8")
+        languages = {path.name: json.loads(path.read_text(encoding="utf-8")) for path in (HERE / "i18n").glob("*.json")}
+        calls = re.findall(r"\b(?:t|counted)\(([^{()]*)", card)
+        used_keys = {key for call in calls for key in re.findall(r'"(\w+)"', call)}
+        self.assertIn("en.json", languages)
+        for name, texts in languages.items():
+            with self.subTest(name):
+                self.assertEqual(set(texts), used_keys)
+                self.assertNotIn("{year}", "".join(texts.values()))
 
 
 if __name__ == "__main__":
