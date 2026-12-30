@@ -304,7 +304,8 @@ def git_stats(commits, start, end):
     for day in period_days:
         streak = streak + 1 if day in days else 0
         longest = max(longest, streak)
-    by_month = {month: months[month] for month in dict.fromkeys(day[:7] for day in period_days)}
+    # Only months whose first day is in the period: a rest of a month would look like a bad one.
+    by_month = {day[:7]: months[day[:7]] for day in period_days if day.endswith("-01")}
     return {"commits": len(times), "days": days, "streak": longest, "hours": [hours[h] for h in range(24)], "months": by_month}
 
 

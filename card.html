@@ -10,7 +10,7 @@ h1{font-size:21px;font-weight:600}h2{font-size:17px;font-weight:600;margin-botto
 .tiles{display:grid;grid-template-columns:repeat(4,auto);justify-content:space-between;margin-bottom:14px}
 .tiles b{display:block;font-size:27px;line-height:1.15;letter-spacing:-.5px}
 .card{background:#191919;border-radius:14px;padding:10px 16px;margin-top:8px}
-svg{display:block;width:100%}svg text{fill:#a8a8a8;font-size:14px}svg text.v{fill:#efefef;font-size:13px}svg text.d{font-size:9px}svg text.in{fill:#191919;font-size:13px}
+svg{display:block;width:100%}svg text{fill:#a8a8a8;font-size:14px}svg text.v{fill:#efefef}svg text.d{font-size:9px}svg text.in{fill:#191919;font-size:13px}
 .head{display:flex;justify-content:space-between;align-items:baseline}
 .note{color:#a8a8a8;font-size:14px;margin-top:8px}.first{text-align:center;margin-top:12px}
 </style><body><script>
@@ -22,18 +22,17 @@ const esc=s=>String(s).replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
 const date=(iso,o={day:"numeric",month:"short"})=>new Date(iso).toLocaleDateString(language,{...o,timeZone:"UTC"});
 const n=x=>Math.round(x).toLocaleString(language),rough=x=>Number(x.toPrecision(2)),sum=a=>a.reduce((x,y)=>x+y,0);
 const compact=(x,digits=2)=>x.toLocaleString(language,{notation:"compact",maximumSignificantDigits:digits});
-// Exact as long as it fits: big() for headline numbers, tight() for narrow columns.
-const big=x=>x<1e5?n(x):compact(x,3),tight=x=>x<1e4?n(x):compact(x);
+const big=x=>x<1e5?n(x):compact(x,3); // exact as long as it fits
 const tile=(v,l)=>`<div><b>${v}</b><span class="sub">${l}</span></div>`;
-// Vertical bars; labelled(i) says which carry their value. If the values are wider than the bars, only the highest one does.
+// Vertical bars; labelled(i) says which carry their value; several get smaller text if they would touch.
 function bars(values,labels,labelled,H){
- const w=W/labels.length,max=Math.max(...values),crowded=values.some((v,i)=>labelled(i)&&tight(v).length*7>w);
+ const w=W/labels.length,max=Math.max(...values),shown=values.filter((_,i)=>labelled(i)),size=shown.length>1?Math.min(13,w/Math.max(...shown.map(v=>big(v).length))/.6):13;
  let o=`<line x1="0" x2="${W}" y1="${H}" y2="${H}" stroke="#474747"/>`;
  labels.forEach((l,i)=>{const h=values[i]/max*(H-17),x=i*w+w/2,y=H-h;
   o+=`<rect x="${i*w+w*.14}" y="${y}" width="${w*.72}" height="${h}" rx="3" fill="var(--accent)"/>`;
   if(l)o+=`<text x="${x}" y="${H+15}" text-anchor="middle">${l}</text>`;
-  const half=tight(values[i]).length*3.8; // keeps the outermost values inside the chart
-  if(values[i]&&(crowded?i===values.indexOf(max):labelled(i)))o+=`<text class="v" x="${Math.max(half,Math.min(W-half,x))}" y="${y-4}" text-anchor="middle">${tight(values[i])}</text>`});
+  const half=big(values[i]).length*size*.29; // keeps the outermost values inside the chart
+  if(values[i]&&labelled(i))o+=`<text class="v" style="font-size:${size}px" x="${Math.max(half,Math.min(W-half,x))}" y="${y-4}" text-anchor="middle">${big(values[i])}</text>`});
  return `<svg viewBox="0 0 ${W} ${H+19}">${o}</svg>`}
 // Two weeks per column, so a whole year fits a phone in one strip; weekends are labelled in the accent color.
 function heat(){
@@ -100,7 +99,7 @@ document.body.innerHTML=`<div class="head"><h1>${t("title")}</h1><span class="su
 <div class="tiles">${tile(big(activeDays),counted(activeDays,"activeDay","activeDays"))+tile(big(g.streak),t("streak"))+(h.merged?tile(big(h.merged),counted(h.merged,"mergedPr","mergedPrs")):"")+tile(big(bc),t("bestDay",{date:date(bd)}))}</div>
 <div class="card"><h2>${t("perDay")}</h2>${heat()}</div>
 <div class="card"><h2>${t("perMonth")}</h2>${bars(Object.values(g.months),months,()=>true,92)}</div>
-<div class="card"><h2>${t("perHour")}</h2>${bars(g.hours,g.hours.map((_,h)=>h%3?"":String(h)),i=>g.hours[i]===Math.max(...g.hours),48)}</div>
+<div class="card"><h2>${t("perHour")}</h2>${bars(g.hours,g.hours.map((_,h)=>h%3?"":String(h)),i=>i===g.hours.indexOf(Math.max(...g.hours)),48)}</div>
 ${ai.models.length?`<div class="card"><h2>${t(estimated?"aiEstimated":"ai")}</h2>
 <div class="tiles" style="margin-bottom:6px;grid-template-columns:repeat(3,auto)">${tile(about+compact(tokens),counted(tokens,"token","tokens"))+tile(about+"$"+big(rough(total("cost")*ai.factor)),t("cost"))+tile(n(total("cached")/total("tokens")*100)+" %",t("cached"))}</div>
 <div class="sub">${t("measured",{date:date(ai.since)})}</div>

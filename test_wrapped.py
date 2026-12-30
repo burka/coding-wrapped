@@ -134,8 +134,8 @@ class GitStats(unittest.TestCase):
     def test_months_of_a_year_and_of_a_window(self):
         self.assertEqual(self.stats("2025-02-01T12:00")["months"], {f"2025-{m:02}": int(m == 2) for m in range(1, 13)})
         months = self.stats("2025-06-16T12:00", "2026-06-15T12:00", "2026-06-15T13:00", period=wrapped.period(None, date(2026, 6, 15)))["months"]
-        self.assertEqual((len(months), list(months)[0], list(months)[-1]), (13, "2025-06", "2026-06"))
-        self.assertEqual((months["2025-06"], months["2025-07"], months["2026-06"]), (1, 0, 2))
+        self.assertEqual((len(months), list(months)[0], list(months)[-1]), (12, "2025-07", "2026-06"))  # June 2025 is cut off
+        self.assertEqual((months["2025-07"], months["2026-06"]), (0, 2))
 
     def test_days_and_hours(self):
         stats = self.stats("2025-02-01T12:00", "2025-02-01T12:30")
