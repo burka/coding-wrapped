@@ -524,8 +524,8 @@ class Forge(Case):
 
 
 class GitHub(Forge):
-    def answers(self, *answers, repos=("me/a",), counts=0):
-        listed = [{"full_name": name, "pushed_at": "2025-05-01T00:00:00Z"} for name in repos]
+    def answers(self, *answers, repos=("me/a",), counts=0, pushed="2025-05-01T00:00:00Z"):
+        listed = [{"full_name": name, "pushed_at": pushed} for name in repos]
         super().answers(*answers, ("search/issues", {"total_count": counts}), ("user/repos", listed))
 
     def github(self, login="me", host="github.com"):
@@ -549,6 +549,10 @@ class GitHub(Forge):
         since = [arg for call in self.calls() for arg in call["args"] if "since=" in arg]
         self.assertIn("since=2024-12-30", since[0])
 
+    def test_last_push_just_before_the_first_day_in_utc(self):
+        self.answers(("commits", [github_commit("1", "2024-12-31T23:10:00Z")]), pushed="2024-12-31T23:30:00Z")
+        self.assertEqual(self.github()["shas"], {"1"})
+
     def test_every_account_uses_its_own_token(self):
         self.answers(("commits", [github_commit("1")]))
         forges = [self.github(login) for login in ("me", "work")]
@@ -567,15 +571,15 @@ class GitHub(Forge):
     def test_blocked_repository_is_skipped(self):
         sso = "Resource protected by organization SAML enforcement"
         self.answers(
-            ("repos/work/b/", sso, 403),
+            ("repos/work/(b|abuse)/", sso, 403),
             ("repos/me/empty/", "Git Repository is empty.", 409),
             ("commits", [github_commit("1")]),
-            repos=["work/b", "me/empty", "me/a"],
+            repos=["work/b", "work/abuse", "me/empty", "me/a"],
         )
         found = self.github()
         self.assertEqual(found["shas"], {"1"})
-        self.assertEqual(len(found["skipped"]), 1)
-        self.assertRegex(found["skipped"][0], "work/b.*SAML")
+        self.assertEqual(len(found["skipped"]), 2)
+        self.assertRegex(" ".join(sorted(found["skipped"])), "work/abuse.*SAML.*work/b.*SAML")
 
     def test_rate_limit_fails(self):
         self.answers(("repos/me/a/", "API rate limit exceeded for user", 403))
@@ -617,6 +621,7 @@ class GitLab(Forge):
         self.assertEqual(found["commits"][0], ("1", stamp("2025-03-01T10:00"), "x", None))
         self.assertEqual((found["name"], found["shas"], found["counts"]), ("GitLab", {"1", "2", "4"}, {"prs": 3, "merged": 2, "issues": 5, "reviews": 4}))
         self.assertTrue(all("gitlab.example.com" in call["args"] for call in self.calls()))
+        self.assertIn("last_activity_after=2024-12-30", str(self.calls()))
 
     def test_all_pages_and_blocked_projects(self):
         more = {"Link": '<https://gitlab.example.com/x?page=2>; rel="next"', "X-Next-Page": 2}
