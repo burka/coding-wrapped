@@ -25,7 +25,7 @@ Paste this into Claude Code, Codex, OpenCode or whatever you like, answer its qu
    - Which other machines do you code on, and should their repositories count, their AI usage, or both? Do not connect to a machine before they agree, and tell them that ccusage is downloaded and run there.
    - Which language (see `i18n/`) and which color?
    - Should the image show the day of their first commit with a coding agent? Yes by default; `first_agent_commit = false` hides it.
-5. Write the answers to the config file and run `./wrapped.py` again. It can take a few minutes. Lines starting with `skipped` name what could not be read, and failed sources are listed at the end; tell your human if one of them matters.
+5. Write the answers to the config file and run `./wrapped.py` again. It can take a few minutes. Lines containing `skipped` name what could not be read, and failed sources are listed at the end; tell your human if one of them matters.
 6. Look at `wrapped.png` and show it. Name the day "Measured since" was set to and ask whether it fits; if not, set `usage_since`. If the first commit with a coding agent is shown, check that day too.
 7. Leave sharing to your human: do not upload the image or commit the config anywhere.
 
@@ -72,7 +72,7 @@ Repositories that were never pushed anywhere count too. Hidden system directorie
 
 ## Repositories you have not cloned
 
-GitHub and GitLab are read through their APIs: only the time, message and SHA of your commits, nothing is cloned. For any other server, clone the history without the files into a directory that is searched:
+GitHub and GitLab are read through their APIs: only the time, message and SHA of your commits, nothing is cloned. On GitHub that covers the default branches of repositories you own, collaborate on or reach through an organization; clone the others. For any other server, clone the history without the files into a directory that is searched:
 
 ```sh
 git clone --bare --filter=blob:none <url> <name>.git
@@ -89,7 +89,7 @@ GitLab support has not been tried with a real login yet; only the response forma
 
 ## How it counts
 
-- The period is the last 365 days, or the calendar year you name.
+- The period is the last 365 days, or the calendar year you name. For an earlier year, the AI numbers are only right if the logs of that year were kept.
 - A commit counts once, however many clones, worktrees or submodules it is in: same checksum, or, after a rebase or cherry-pick, same author time and subject. Merges are left out, except in the contributions total, which counts them like GitHub does.
 - Claude Code deletes logs after 30 days by default. The first complete day is found automatically (with several machines the latest one, leaving out machines with less than 5 % of the Claude tokens), and the time before it is estimated from the size of your commits. If you only started during the period, nothing is estimated for the time before: the start is the first trace of an agent in your commits, Claude Code's prompt history or the logs. If the complete day is wrong, set `usage_since = 2026-03-01`; it only applies if it lies in the period. To keep logs longer, raise `cleanupPeriodDays` in `~/.claude/settings.json`.
 - The first commit with a coding agent is the oldest one of yours, from any time up to the end of the period, that carries an agent's mark such as `Co-Authored-By: Claude`. Only clones are searched. Agents that leave no mark are not found.
