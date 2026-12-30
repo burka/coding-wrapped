@@ -743,6 +743,7 @@ class Program(Forge):
             mail + "[[hosts]]\n": "hosts",
             mail + local + 'agents = { "A=B" = ["~"] }\n': "agents",
             'emails = ["me\\u0000@example.com"]\n' + local: "emails",
+            mail + '[hosts."a\\u0000b"]\n': "hosts",
         }
         for text, key in cases.items():
             with self.subTest(text):

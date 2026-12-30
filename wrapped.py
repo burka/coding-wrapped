@@ -78,7 +78,7 @@ KEYS = {
     "usage_since": (lambda v: type(v) is date, "usage_since = 2025-01-31"),
     "github": (lambda v: is_table(v, is_text, is_list), '`"github.com" = "login"` below `[github]`'),
     "gitlab": (lambda v: is_table(v, is_text), '`"gitlab.com" = "username"` below `[gitlab]`'),
-    "hosts": (lambda v: is_table(v, lambda host: isinstance(host, dict)) and v, '`[hosts.local]` or `[hosts."me@server.example.com"]`'),
+    "hosts": (lambda v: is_table(v, lambda host: isinstance(host, dict)) and is_list(list(v)) and v, '`[hosts.local]` or `[hosts."me@server.example.com"]`'),
 }
 HOST_KEYS = {
     "repos": (is_list, 'repos = ["~"]'),
